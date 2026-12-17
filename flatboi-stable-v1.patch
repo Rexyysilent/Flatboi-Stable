@@ -1,0 +1,3890 @@
+diff --git a/vc_reader/src/cpp/sources/image_encode.cpp b/vc_reader/src/cpp/sources/image_encode.cpp
+--- a/vc_reader/src/cpp/sources/image_encode.cpp
++++ b/vc_reader/src/cpp/sources/image_encode.cpp
+@@ -29,14 +29,24 @@
+     ~JpegState() { jpeg_destroy_compress(&encoder); std::free(bytes); }
+ };
+ }
+-std::vector<std::uint8_t> encodePng(ImageView image) {
++static std::vector<std::uint8_t> encodePngImpl(ImageView image,bool immediateWrite) {
+     check(image,false);
+     png_image png{};
+     png.version=PNG_IMAGE_VERSION;png.width=png_uint_32(image.cols);png.height=png_uint_32(image.rows);
+     const png_uint_32 formats[]{PNG_FORMAT_GRAY,PNG_FORMAT_GA,PNG_FORMAT_RGB,PNG_FORMAT_RGBA};
+     png.format=formats[image.channels-1];
+     png_alloc_size_t size=0;
+-    if (!png_image_write_to_memory(&png,nullptr,&size,0,image.data,0,nullptr)) {
++    // png_image_write_to_memory(nullptr, ...) is itself a full compression.
++    // For bounded, immediately-written images use the documented libpng
++    // capacity instead. Do not retain that capacity in the public encoder.
++    // The small cap also keeps macro arithmetic below 32-bit overflow.
++#if defined(PNG_IMAGE_PNG_SIZE_MAX)
++    if (immediateWrite && std::uint64_t(image.rows)*image.cols*image.channels <= (16u<<20)) {
++        const auto bound=PNG_IMAGE_PNG_SIZE_MAX(png);
++        if (bound > 0 && bound <= (24u<<20)) size=bound;
++    }
++#endif
++    if (size==0 && !png_image_write_to_memory(&png,nullptr,&size,0,image.data,0,nullptr)) {
+         std::string error=png.message;png_image_free(&png);throw std::runtime_error(error);
+     }
+     std::vector<std::uint8_t> bytes(size);
+@@ -44,6 +54,9 @@
+         std::string error=png.message;png_image_free(&png);throw std::runtime_error(error);
+     }
+     png_image_free(&png);bytes.resize(size);return bytes;
++}
++std::vector<std::uint8_t> encodePng(ImageView image) {
++    return encodePngImpl(image,false);
+ }
+ std::vector<std::uint8_t> encodeJpeg(ImageView image,int quality) {
+     check(image,true);
+@@ -70,7 +83,7 @@
+     auto suffix=utf8String(path.extension());
+     std::transform(suffix.begin(),suffix.end(),suffix.begin(),[](unsigned char c){return char(std::tolower(c));});
+     if(suffix==".tif" || suffix==".tiff") {writeTiff(path,image);return;}
+-    const auto bytes=suffix==".png"?encodePng(image):suffix==".jpg" || suffix==".jpeg"?encodeJpeg(image,quality):
++    const auto bytes=suffix==".png"?encodePngImpl(image,true):suffix==".jpg" || suffix==".jpeg"?encodeJpeg(image,quality):
+         throw std::invalid_argument("image extension must be png, jpg, jpeg, tif or tiff");
+     zarr::atomicWrite(path,bytes.data(),bytes.size());
+ }
+diff --git a/volume-cartographer/apps/src/vc_render_tifxyz.cpp b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+--- a/volume-cartographer/apps/src/vc_render_tifxyz.cpp
++++ b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+@@ -1,4 +1,6 @@
+ #include <vc_reader/display.hpp>
++#include "vc/core/util/uv_chart/chart.hpp"
++#include "vc/core/util/uv_chart/precise.hpp"
+ #include <iostream>
+ #include "vc/core/util/CudaSampling.hpp"
+ #include "vc/core/util/QuadSurface.hpp"
+@@ -188,6 +190,7 @@
+ struct RenderSurface {
+     cv::Mat_<cv::Vec3f> vertices;
+     std::unique_ptr<vcr::grid::Surface> grid;
++    std::unique_ptr<vc::pullback::Chart> chart;
+ };
+ 
+ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpolation interpolation, float scaleSeg,
+@@ -234,6 +237,15 @@
+         for (auto& o : request.offsets)
+             o = -o;
+     request.composite = composite;
++    if (surface.chart) {
++        if (raster.kx != 0 || raster.ky != 0)
++            throw std::runtime_error("UV chart rendering requires an unsheared sampling lattice");
++        const auto xy = surface.chart->pull({raster.x0, raster.y0, raster.sx, raster.sy, raster.width, raster.height});
++        const auto count = xy.size() / 2;
++        std::vector<float> xyz(3 * count), normals(3 * count);
++        vc::pullback::positions(*surface.grid, xy, xyz.data(), normals.data());
++        return vcr::grid::sample(vcr::grid::Points{xyz.data(), normals.data(), raster.width, raster.height}, request);
++    }
+     return vcr::grid::sample(*surface.grid, raster, request);
+ }
+ 
+@@ -819,6 +831,8 @@
+     optional.add_options()
+         ("help,h", "Show this help message")
+         ("segmentation,s", po::value<std::string>(), "Path to a single tifxyz segmentation folder")
++        ("chart-source", po::value<std::string>(), "Original local tifxyz paired with --chart-map: evaluate original positions and normals")
++        ("chart-map", po::value<std::string>(), "Checked UV correspondence for --segmentation (requires --chart-source)")
+         ("cache-gb", po::value<size_t>(), "Memory cache size in GB (default: 16, or half the memory available to this process if that is less)")
+         ("cuda", po::bool_switch(), "Sample on the GPU (3-D uint8 volumes; fails without a device)")
+         ("cuda-cache-gb", po::value<size_t>()->default_value(vc::cuda::kDefaultToolCacheGb), "Device memory for the volume with --cuda, in GB")
+@@ -988,6 +1002,11 @@
+         logPrintf(stderr, "Error: --volume-uuid replaces --affine and --scale-segmentation\n");
+         return EXIT_FAILURE;
+     }
++    const bool pullUV = parsed.count("chart-map") != 0;
++    if (pullUV != (parsed.count("chart-source") != 0) || (pullUV && store_mode)) {
++        logPrintf(stderr, "Error: provide both --chart-map and --chart-source with a local --segmentation\n");
++        return EXIT_FAILURE;
++    }
+     std::filesystem::path seg_path = store_mode ? store_options->surfaces.front() : parsed["segmentation"].as<std::string>();
+ 
+     float tgt_scale = parsed["scale"].as<float>();
+@@ -1363,6 +1382,30 @@
+         }
+         catch (...) { logPrintf(stderr, "Error loading: %s\n", seg_folder.string().c_str()); return false; }
+ 
++
++        std::unique_ptr<QuadSurface> original;
++        std::unique_ptr<vc::pullback::Chart> chart;
++        if (pullUV) {
++            try {
++                const auto shape = surf->gridSize();
++                vc::pullback::checkedSites({shape.height,shape.width});
++                original = load_quad_from_tifxyz(parsed["chart-source"].as<std::string>());
++                const auto sourceScale = original->scale();
++                // Use the same missing-point convention as the target surface.
++                for (auto& p : *original->rawPointsPtr())
++                    if (p[0] == -1) p = {NAN,NAN,NAN};
++                if (sourceScale != surf->scale())
++                    throw std::runtime_error("different source/target scales");
++                auto view = [](const QuadSurface& s) {
++                    const auto* p = s.rawPointsPtr();
++                    return vc::pullback::Grid{reinterpret_cast<const float*>(p->ptr()), {p->rows,p->cols}, p->step1()};
++                };
++                chart = std::make_unique<vc::pullback::Chart>(parsed["chart-map"].as<std::string>(),
++                    view(*original), view(*surf), std::array<float,2>{sourceScale[0],sourceScale[1]});
++            } catch (const std::exception& e) {
++                logPrintf(stderr, "Error: original UV sheet rejected: %s\n", e.what()); return false;
++            }
++        }
+ 
+         // Replace sentinel -1 with NaN
+         auto* raw_points = surf->rawPointsPtr();
+@@ -1550,7 +1593,8 @@
+ 
+         // ---- Render pass ----
+         {
+-            const auto surface = renderSurface(*surf, interpolation, scale_seg, hasAffine, affineTransform, levelMap);
++            auto surface = renderSurface(pullUV ? *original : *surf, interpolation, scale_seg, hasAffine, affineTransform, levelMap);
++            surface.chart = std::move(chart);
+             auto* tifs = tifWriters.empty() ? nullptr : &tifWriters;
+             if (useU16)
+                 renderTiles<uint16_t>(*surf, surface, volume, sourceType,
+diff --git a/volume-cartographer/core/include/vc/core/util/uv_chart/chart.hpp b/volume-cartographer/core/include/vc/core/util/uv_chart/chart.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/core/include/vc/core/util/uv_chart/chart.hpp
+@@ -0,0 +1,187 @@
++#pragma once
++// A geometry-preserving rendering path.  A regular flattened grid is an atlas,
++// not a new approximation to the measured surface: pull target pixels through
++// its exact UV triangles to the original continuous surface before sampling CT.
++#include "exact.hpp"
++#include <array>
++#include <bit>
++#include <fstream>
++#include <cmath>
++#include <filesystem>
++#include <algorithm>
++#include <limits>
++#include <stdexcept>
++#include <vector>
++namespace vc::pullback {
++using Point=exact_strip::Point;
++using Size=std::uint64_t;
++using ID=std::uint32_t;
++constexpr int binSide=16;
++constexpr int fixed=256;
++constexpr int cell=binSide*fixed;
++constexpr Size maxSites=8000000; // deliberately bounded for materialized charts
++constexpr Size offset=14695981039346656037ull,prime=1099511628211ull;
++inline void check(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
++struct Shape { int rows,cols; };
++struct Grid {
++ const float* data;Shape shape;std::size_t stride;
++ const float* at(int i)const{return data+(i/shape.cols)*stride+3*(i%shape.cols);}
++ bool valid(int i)const{
++  auto p=at(i);return p[0]>=0&&p[1]>=0&&p[2]>0&&std::isfinite(p[0])&&std::isfinite(p[1])&&std::isfinite(p[2]);
++ }
++ Size hash()const{
++  Size h=offset;
++  for(int i=0;i<shape.rows*shape.cols;++i){
++   auto p=at(i);bool ok=valid(i);
++   for(int k=0;k<3;++k)h=(h^std::bit_cast<ID>(ok?p[k]:-1.f))*prime;
++  }return h;
++ }
++};
++struct Raster {
++ double x,y,dx,dy;int width,height;
++};
++inline Size checkedSites(Shape s){
++ check(s.cols>=2&&s.rows>=2&&s.cols<7600000&&s.rows<7600000&&Size(s.cols)*s.rows<=maxSites,"UV chart exceeds materialized limit");
++ return Size(s.cols)*s.rows;
++}
++inline Size hashMap(const std::vector<Point>& data){
++ Size h=offset;
++ for(Point p:data){h=(h^ID(p.x))*prime;h=(h^ID(p.y))*prime;}
++ return h;
++}
++struct Header {
++ std::array<char,8> magic={'V','C','P','U','L','L','1','\n'};
++ std::array<ID,4> shape{};
++ Size active=0,faces=0,sourceHash=0,targetHash=0,mapHash=0;
++ std::array<float,2> scale{};
++};
++static_assert(sizeof(Header)==72&&sizeof(Point)==8);
++inline void writeFile(const std::filesystem::path& file,const Grid& source,const Grid& target,
++                      std::array<float,2> scale,const std::vector<Point>& points,Size active,Size faces){
++ check(std::endian::native==std::endian::little,"UV chart writer requires little-endian host");
++ check(!std::filesystem::exists(file),"UV chart file exists");
++ check(checkedSites(source.shape)==points.size()&&checkedSites(target.shape)>0,"invalid UV chart dimensions");
++ Header h;
++ h.shape={ID(source.shape.rows),ID(source.shape.cols),ID(target.shape.rows),ID(target.shape.cols)};
++ h.active=active;h.faces=faces;h.scale=scale;
++ h.sourceHash=source.hash();h.targetHash=target.hash();h.mapHash=hashMap(points);
++ auto temp=file;temp+=".pending";check(!std::filesystem::exists(temp),"UV chart temporary file exists");
++ std::ofstream f(temp,std::ios::binary);f.write(reinterpret_cast<const char*>(&h),sizeof(h));
++ f.write(reinterpret_cast<const char*>(points.data()),std::streamsize(points.size()*sizeof(Point)));
++ f.close();check(bool(f),"cannot finish UV chart file");
++ std::filesystem::rename(temp,file);
++}
++class Chart {
++ Shape src,dst;
++ int nbx,nby;
++ std::vector<Point> uv;
++ std::vector<std::vector<ID>> bins;
++ Size references=0;
++ struct Tri {Point a,b,c;};
++ Tri tri(ID id)const{
++  int i=int(id>>1);
++  return (id&1)?Tri{uv[i+src.cols],uv[i+1],uv[i+src.cols+1]}:Tri{uv[i+src.cols],uv[i],uv[i+1]};
++ }
++ static int bin(int x,int n){return std::clamp(x/cell,0,n-1);}
++ void index(ID id,exact_strip::Guard& guard){
++  auto [a,b,c]=tri(id);
++  check(exact_strip::det(a,b,c)>0,"UV triangle not strictly positive");
++  guard.triangle(a,b,c);
++  int x0=bin(std::min({a.x,b.x,c.x}),nbx),x1=bin(std::max({a.x,b.x,c.x}),nbx);
++  int y0=bin(std::min({a.y,b.y,c.y}),nby),y1=bin(std::max({a.y,b.y,c.y}),nby);
++  references+=Size(x1-x0+1)*(y1-y0+1);
++  check(references<=12ull*uv.size()+8192,"UV bin fanout exceeds limit");
++  for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x)bins[y*nbx+x].push_back(id);
++ }
++ // Canonical edge evaluation makes simultaneous opposite orientations exact
++ // negatives even when two vertices are far from the local image origin.
++ static double edge(Point a,Point b,double x,double y){
++  bool reverse=a.y>b.y||(a.y==b.y&&a.x>b.x);
++  if(reverse)std::swap(a,b);
++  double q=std::fma(double(b.x-a.x),y-a.y,-double(b.y-a.y)*(x-a.x));
++  return reverse?-q:q;
++ }
++ static bool accepts(double q,Point a,Point b){
++  return q>0||(q==0&&(b.y<a.y||(b.y==a.y&&b.x<a.x)));
++ }
++ public:
++ Chart(const std::filesystem::path& file,Grid source,Grid target,std::array<float,2> scale):src(source.shape),dst(target.shape){
++  check(std::endian::native==std::endian::little,"UV chart reader requires little-endian host");
++  auto n=checkedSites(src);checkedSites(dst);
++  check(std::filesystem::file_size(file)==sizeof(Header)+n*sizeof(Point),"wrong UV chart file size");
++  std::ifstream f(file,std::ios::binary);
++  Header head;
++  f.read(reinterpret_cast<char*>(&head),sizeof(head));check(bool(f),"short UV chart header");
++  check(head.magic==Header{}.magic&&head.shape==std::array<ID,4>{ID(src.rows),ID(src.cols),ID(dst.rows),ID(dst.cols)},"UV chart dimension or version mismatch");
++  check(head.scale==scale&&scale[0]>0&&scale[1]>0,"UV chart scale mismatch");
++  check(head.sourceHash==source.hash()&&head.targetHash==target.hash(),"source/target geometry checksum mismatch");
++  uv.resize(n);f.read(reinterpret_cast<char*>(uv.data()),std::streamsize(n*sizeof(Point)));
++  check(bool(f)&&head.mapHash==hashMap(uv),"invalid UV chart coordinate checksum");
++  nbx=(dst.cols+binSide-1)/binSide;nby=(dst.rows+binSide-1)/binSide;
++  bins.resize(std::size_t(nbx)*nby);
++  exact_strip::Guard guard(dst.cols,dst.rows);
++  std::vector<std::uint8_t> isQuad(n),used(n);
++  const int w=src.cols,h=src.rows;
++  for(int y=0;y+1<h;++y)for(int x=0;x+1<w;++x){
++   int i=y*w+x;
++   if(source.valid(i)&&source.valid(i+1)&&source.valid(i+w)&&source.valid(i+w+1)){
++    isQuad[i]=1;used[i]=used[i+1]=used[i+w]=used[i+w+1]=1;
++   }
++  }
++  Size actual=0;
++  for(int i=0;i<int(n);++i){
++   const Point p=uv[i];
++   if(used[i]){
++    check(p.x>=0&&p.y>=0&&p.x<=fixed*(dst.cols-1)+1&&p.y<=fixed*(dst.rows-1)+1,"invalid active UV coordinate");
++    ++actual;
++   }else check(p.x==-1&&p.y==-1,"unexpected unreferenced UV");
++  }
++  for(int y=0;y+1<h;++y)for(int x=0;x+1<w;++x){
++   int i=y*w+x;if(!isQuad[i])continue;
++   if(!y||!isQuad[i-w])guard.edge(uv[i],uv[i+1]);
++   if(!x||!isQuad[i-1])guard.edge(uv[i+w],uv[i]);
++   if(!isQuad[i+1])guard.edge(uv[i+1],uv[i+w+1]);
++   if(!isQuad[i+w])guard.edge(uv[i+w+1],uv[i+w]);
++   index(2*i,guard);index(2*i+1,guard);
++  }
++  check(head.active==actual&&head.faces==guard.active_faces,"UV chart support differs from original");
++  check(guard.finish(),"UV chart area multiplicity check failed");
++ }
++ // Output is column,row in the original grid. Missing sites use -1,-1.
++ // No source pixel values are needed for this map.
++ std::vector<double> pull(Raster r)const{
++  check(r.width>0&&r.height>0&&Size(r.width)*r.height<=4194304,"UV tile dimensions invalid");
++  check(std::isfinite(r.x)&&std::isfinite(r.y)&&r.dx>0&&r.dy>0&&std::isfinite(r.dx)&&std::isfinite(r.dy),"UV tile coordinates invalid");
++  std::vector<double> xy(Size(r.width)*r.height*2,-1.f);
++  double x0=r.x*fixed,y0=r.y*fixed,dx=r.dx*fixed,dy=r.dy*fixed;
++  double x1=x0+(r.width-1)*dx,y1=y0+(r.height-1)*dy;
++  check(std::isfinite(x0)&&std::isfinite(y0)&&std::isfinite(x1)&&std::isfinite(y1),"UV tile extent overflow");
++  if(x1<0||y1<0||x0>fixed*(dst.cols-1)+1||y0>fixed*(dst.rows-1)+1)return xy;
++  auto lo=[](double t,int n){return int(std::clamp(std::floor(t/cell),0.,double(n-1)));};
++  std::vector<ID> ids;
++  for(int y=lo(y0,nby);y<=lo(y1,nby);++y)for(int x=lo(x0,nbx);x<=lo(x1,nbx);++x){
++   const auto& row=bins[y*nbx+x];ids.insert(ids.end(),row.begin(),row.end());
++  }
++  std::sort(ids.begin(),ids.end());ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
++  auto begin=[](int a,double x,double d,int n){return int(std::clamp(std::floor((a-x)/d),0.,double(n)));};
++  auto end=[](int a,double x,double d,int n){return int(std::clamp(std::ceil((a-x)/d),-1.,double(n-1)));};
++  for(ID id:ids){
++   auto [a,b,c]=tri(id);
++   const int i=int(id>>1),x=i%src.cols,y=i/src.cols;
++   int u0=begin(std::min({a.x,b.x,c.x}),x0,dx,r.width),u1=end(std::max({a.x,b.x,c.x}),x0,dx,r.width);
++   int v0=begin(std::min({a.y,b.y,c.y}),y0,dy,r.height),v1=end(std::max({a.y,b.y,c.y}),y0,dy,r.height);
++   const double den=double(exact_strip::det(a,b,c));
++   for(int v=v0;v<=v1;++v)for(int u=u0;u<=u1;++u){
++    double px=x0+u*dx,py=y0+v*dy;
++    double p=edge(b,c,px,py),q=edge(c,a,px,py),s=edge(a,b,px,py);
++    if(!accepts(p,b,c)||!accepts(q,c,a)||!accepts(s,a,b))continue;
++    const double gx=x+((id&1)?1.-p/den:s/den),gy=y+((id&1)?1.-q/den:p/den);
++    auto j=std::size_t(v*r.width+u)*2;
++    check(xy[j]<0,"two UV triangles claim one pixel");
++    xy[j]=gx;xy[j+1]=gy;
++   }
++  }
++  return xy;
++ }
++};
++}
+diff --git a/volume-cartographer/core/include/vc/core/util/uv_chart/exact.hpp b/volume-cartographer/core/include/vc/core/util/uv_chart/exact.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/core/include/vc/core/util/uv_chart/exact.hpp
+@@ -0,0 +1,114 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++#include <stdexcept>
++#include <set>
++#include <string>
++#include <vector>
++namespace exact_strip {
++using I=std::int64_t;
++using Wide=__int128_t;
++struct Point {std::int32_t x,y;};
++inline I det(Point a,Point b,Point c){
++ return (I(b.x)-a.x)*(I(c.y)-a.y)-(I(b.y)-a.y)*(I(c.x)-a.x);
++}
++struct Fraction {I n;int d;};
++inline int cmp(Fraction l,Fraction r){
++ auto q=Wide(l.n)*r.d-Wide(r.n)*l.d;
++ return (q>0)-(q<0);
++}
++struct Segment {
++ Point low,high;int sign;
++ Fraction at(int y)const{
++  return {I(low.x)*(high.y-y)+I(high.x)*(y-low.y),high.y-low.y};
++ }
++};
++struct Event {int y,index;bool insert;};
++struct Interval {Fraction lower,upper;int sign,id;};
++struct Guard {
++ int width,height;
++ std::uint64_t active_faces=0,boundary_edges=0,orientation_violations=0,edge_coincidences=0;
++ int slabs=0,peak_active=0,max_coverage=0,first_bad_slab=-1;
++ I min_double_area=std::numeric_limits<I>::max();
++ Wide face_area_sum=0,contour_area_sum=0;
++ std::string reason="not checked";
++ std::vector<Segment> edges;
++ Guard(int w,int h):width(w),height(h) {
++  if(w<2||h<2||w>7600000||h>7600000)throw std::invalid_argument("unsupported raster size");
++ }
++ void triangle(Point a,Point b,Point c) {
++  ++active_faces;
++  const I d=det(a,b,c);min_double_area=std::min(min_double_area,d);
++  if(d<=0)++orientation_violations;
++  face_area_sum+=d;
++ }
++ Point rotate(Point a)const{
++  // Sweep along the long coordinate of a strip and preserve orientation.
++  return (width>=height)?Point{(height-1)*256-a.y,a.x}:a;
++ }
++ void edge(Point a,Point b){
++  ++boundary_edges;
++  contour_area_sum+=Wide(a.x)*b.y-Wide(a.y)*b.x;
++  a=rotate(a);b=rotate(b);
++  if(a.y==b.y)return;
++  const int weight=(a.y>b.y)?1:-1;
++  if(a.y>b.y)std::swap(a,b);
++  edges.push_back({a,b,weight});
++ }
++ // Exact fixed-point analogue of the winding test. The endpoints split the
++ // sweep into slabs. Two non-horizontal lines cannot exchange order within
++ // a slab unless their exact rational endpoint orders differ. Coincident
++ // intervals have no area between them and must be counted as one event.
++ // This certifies positive-area multiplicity only, not all boundary contacts.
++ bool finish(){
++  auto fail=[&](const char* msg,int y=-1){reason=msg;first_bad_slab=y;return false;};
++  if(!active_faces||edges.empty())return fail("empty mesh");
++  if(face_area_sum!=contour_area_sum)return fail("triangle/contour area mismatch");
++  if(orientation_violations)return fail("active triangle collapse or inversion");
++  if(edges.size()>=std::size_t(std::numeric_limits<int>::max()))return fail("boundary index limit");
++  std::vector<Event> events;events.reserve(2*edges.size());
++  for(int i=0;i<int(edges.size());++i) {
++   events.push_back({edges[i].low.y,i,true});events.push_back({edges[i].high.y,i,false});
++  }
++  std::sort(events.begin(),events.end(),[](const Event& a,const Event& b){return a.y<b.y;});
++  std::set<int> active;
++  std::vector<Interval> crossings;
++  for(std::size_t i=0;i<events.size();){
++   const int lo=events[i].y;
++   while(i<events.size()&&events[i].y==lo){
++    auto e=events[i++];
++    if(e.insert)active.insert(e.index);else active.erase(e.index);
++   }
++   if(i==events.size()||active.empty())continue;
++   const int hi=events[i].y;++slabs;peak_active=std::max(peak_active,int(active.size()));
++   crossings.clear();
++   for(int j:active) {
++    const auto& edge=edges[j];
++    crossings.push_back({edge.at(lo),edge.at(hi),edge.sign,j});
++   }
++   std::sort(crossings.begin(),crossings.end(),[](const Interval& a,const Interval& b) {
++    const int left=cmp(a.lower,b.lower);
++    return left?left<0:cmp(a.upper,b.upper)<0;
++   });
++   int coverage=0;
++   for(std::size_t j=0;j<crossings.size();){
++    const auto& cur=crossings[j];
++    if(j>0 && cmp(crossings[j-1].upper,cur.upper)>0)return fail("proper crossing in open slab",lo);
++    std::size_t k=j+1;
++    int delta=cur.sign;
++    while(k<crossings.size()&&cmp(cur.lower,crossings[k].lower)==0&&cmp(cur.upper,crossings[k].upper)==0){
++      delta+=crossings[k++].sign;++edge_coincidences;
++    }
++    coverage+=delta;max_coverage=std::max(max_coverage,coverage);
++    if(coverage<0||coverage>1)return fail("positive-area multiplicity outside [0,1]",lo);
++    j=k;
++   }
++   if(coverage!=0)return fail("open contour in slab",lo);
++  }
++  if(!active.empty()||max_coverage!=1)return fail("invalid contour closure");
++  reason="active fixed-point triangles positive; exact contour degree 0 or 1";
++  return true;
++ }
++};
++}
+diff --git a/volume-cartographer/core/include/vc/core/util/uv_chart/precise.hpp b/volume-cartographer/core/include/vc/core/util/uv_chart/precise.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/core/include/vc/core/util/uv_chart/precise.hpp
+@@ -0,0 +1,61 @@
++#pragma once
++// Position and analytic derivatives from a full, unmasked 4x4 cardinal
++// stencil. Keep query coordinates and the patch evaluation in double up
++// to the float interface of grid::sample(Points,...). At boundaries, across
++// pieces, or when special normal rules apply, use the native pointsAt path.
++#include <vc_reader/grid.hpp>
++#include <cmath>
++#include <array>
++#include <vector>
++namespace vc::pullback {
++struct CurvePair {double value,derivative;};
++inline CurvePair cardinal(double a,double b,double c,double d,double t){
++ double p=c-a,q=2*a-5*b+4*c-d,r=3*(b-c)+d-a;
++ return {b+.5*t*(p+t*(q+t*r)),.5*(p+t*(2*q+3*t*r))};
++}
++inline bool interior(const vcr::grid::Vertices& v,double x,double y,bool flip,float* xyz,float* normals){
++ int i=int(x),j=int(y);
++ if(i<1||j<1||i+2>=v.cols||j+2>=v.rows)return false;
++ double du[3],dv[3];
++ for(int k=0;k<3;++k){
++  double a[4],b[4];
++  for(int r=0;r<4;++r){
++   const float* p=v.xyz+(j+r-1)*v.stride+3*(i-1)+k;
++   // The renderer has canonicalized every invalid source point to NaN.
++   // Do not dereference any possibly transient caller-supplied validity view.
++   if(!(std::isfinite(p[0])&&std::isfinite(p[3])&&std::isfinite(p[6])&&std::isfinite(p[9])))return false;
++   auto h=cardinal(p[0],p[3],p[6],p[9],x-i);
++   a[r]=h.value;b[r]=h.derivative;
++  }
++  auto vertical=cardinal(a[0],a[1],a[2],a[3],y-j);
++  xyz[k]=float(vertical.value);dv[k]=vertical.derivative;
++  du[k]=cardinal(b[0],b[1],b[2],b[3],y-j).value;
++ }
++ double n[3]={du[1]*dv[2]-du[2]*dv[1],du[2]*dv[0]-du[0]*dv[2],du[0]*dv[1]-du[1]*dv[0]};
++ double len=std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
++ if(!(len>1.e-12&&std::isfinite(len)))return false;
++ for(int k=0;k<3;++k)normals[k]=float((flip?-n[k]:n[k])/len);
++ return true;
++}
++inline void positions(const vcr::grid::Surface& s,const std::vector<double>& xy,float* xyz,float* normals){
++ const auto& options=s.options();
++ const auto& v=s.vertices();
++ const bool eligible=options.interpolation==vcr::grid::Interpolation::Bicubic&&!v.normals&&
++  options.components.empty()&&options.spacing==std::array<float,3>{1,1,1}&&options.core==std::array<int,4>{0,0,0,0};
++ std::vector<std::size_t> missing;
++ std::vector<float> coords;
++ for(std::size_t i=0;i<xy.size()/2;++i){
++  double x=xy[2*i],y=xy[2*i+1];
++  if(x<0||y<0){std::fill_n(xyz+3*i,3,NAN);std::fill_n(normals+3*i,3,NAN);continue;}
++  if(eligible&&interior(v,x,y,options.flipNormals,xyz+3*i,normals+3*i))continue;
++  coords.push_back(float(x));coords.push_back(float(y));missing.push_back(i);
++ }
++ if(missing.empty())return;
++ std::vector<float> points(3*missing.size()),unit(3*missing.size());
++ s.pointsAt(coords.data(),missing.size(),points.data(),unit.data());
++ for(std::size_t k=0;k<missing.size();++k){
++  std::copy_n(points.data()+3*k,3,xyz+3*missing[k]);
++  std::copy_n(unit.data()+3*k,3,normals+3*missing[k]);
++ }
++}
++}
+diff --git a/volume-cartographer/core/src/SurfaceMeshing.cpp b/volume-cartographer/core/src/SurfaceMeshing.cpp
+--- a/volume-cartographer/core/src/SurfaceMeshing.cpp
++++ b/volume-cartographer/core/src/SurfaceMeshing.cpp
+@@ -33,9 +33,23 @@
+ GridMesh meshGrid(const cv::Mat_<cv::Vec3f>& points)
+ {
+     GridMesh mesh;
+-    cv::Mat_<int> idxs(points.size(), -1);
++    if (points.rows < 2 || points.cols < 2) return mesh;
++    // Validity is a property of the vertex. Read it once, not once per
++    // incident cell. count also bounds storage on sparse/padded surfaces.
++    cv::Mat_<uint8_t> valid(points.size());
++    std::size_t count = 0;
++    for (int r = 0; r < points.rows; ++r)
++        for (int c = 0; c < points.cols; ++c) {
++            valid(r,c) = vc::geometry::validSurfacePoint(points(r,c));
++            count += valid(r,c);
++        }
++    mesh.positions.reserve(count);
++    mesh.cells.reserve(count);
++    mesh.faces.reserve(2 * count);
++    // No processed row will be touched after we advance past it.
++    cv::Mat_<int> idxs(2, points.cols, -1);
+     const auto vertex = [&](int row, int col) {
+-        int& idx = idxs(row, col);
++        int& idx = idxs(row & 1, col);
+         if (idx == -1) {
+             idx = static_cast<int>(mesh.positions.size());
+             mesh.positions.push_back(points(row, col));
+@@ -43,9 +57,12 @@
+         }
+         return idx;
+     };
+-    for (int j = 0; j < points.rows - 1; ++j)
++    for (int j = 0; j < points.rows - 1; ++j) {
++        std::fill_n(idxs.ptr<int>((j + 1) & 1), points.cols, -1);
++        const auto* a = valid.ptr<uint8_t>(j);
++        const auto* b = valid.ptr<uint8_t>(j + 1);
+         for (int i = 0; i < points.cols - 1; ++i)
+-            if (loc_valid(points, cv::Vec2d(j, i))) {
++            if (a[i] && a[i+1] && b[i] && b[i+1]) {
+                 const int c00 = vertex(j, i);
+                 const int c01 = vertex(j, i + 1);
+                 const int c10 = vertex(j + 1, i);
+@@ -53,6 +70,7 @@
+                 mesh.faces.emplace_back(c10, c00, c01);
+                 mesh.faces.emplace_back(c10, c01, c11);
+             }
++    }
+     return mesh;
+ }
+ 
+@@ -79,11 +97,26 @@
+     lifted.valid.assign(fine.cells.size(), 0);
+     const int rows = coarsePoints.rows, cols = coarsePoints.cols;
+     if (rows < 2 || cols < 2) return lifted;
++    if (stride < 1) throw std::invalid_argument("positive stride required");
++    cv::Mat_<uint8_t> ok(rows-1, cols-1);
++    for (int r = 0; r < rows - 1; ++r)
++        for (int c = 0; c < cols - 1; ++c)
++            ok(r,c) = loc_valid(coarsePoints, cv::Vec2d(r,c));
+ #pragma omp parallel for schedule(static)
+     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(fine.cells.size()); ++i) {
+         const int row = fine.cells[i][0], col = fine.cells[i][1];
+         const double gr = double(row) / stride;
+         const double gc = double(col) / stride;
++        // First possible distance-zero cell, including ties at exact
++        // boundaries. If valid this is exactly the original row-major winner.
++        const int r0 = row > 0 ? (row - 1) / stride : 0;
++        const int c0 = col > 0 ? (col - 1) / stride : 0;
++        if (row >= 0 && col >= 0 && r0 < rows - 1 && c0 < cols - 1 && ok(r0,c0)) {
++            const cv::Vec2d uv = quadUV(r0, c0, gr, gc);
++            lifted.uvs[i] = cv::Vec2f(float(uv[0]), float(uv[1]));
++            lifted.valid[i] = 1;
++            continue;
++        }
+         // The valid decimated quad nearest to the vertex, within two cells: the
+         // one it lies in when there is one. Distances are in fine cells.
+         const int reach = 2 * stride;
+@@ -91,7 +124,7 @@
+         int bestRow = -1, bestCol = -1;
+         for (int r = std::max(0, int(std::ceil(gr)) - 3); r <= std::min(rows - 2, int(std::floor(gr)) + 2); ++r)
+             for (int c = std::max(0, int(std::ceil(gc)) - 3); c <= std::min(cols - 2, int(std::floor(gc)) + 2); ++c) {
+-                if (!loc_valid(coarsePoints, cv::Vec2d(r, c))) continue;
++                if (!ok(r,c)) continue;
+                 const int dr = row - std::clamp(row, r * stride, (r + 1) * stride);
+                 const int dc = col - std::clamp(col, c * stride, (c + 1) * stride);
+                 const int d = dr * dr + dc * dc;
+@@ -494,11 +527,16 @@
+     const long long bias1 = isTopLeft(X[0] - X[2], Y[0] - Y[2]) ? 0 : -1; // edge C->A
+     const long long bias2 = isTopLeft(X[1] - X[0], Y[1] - Y[0]) ? 0 : -1; // edge A->B
+ 
+-    // Bounding box on the pixel grid.
+-    const int min_x = std::max(0, static_cast<int>(std::floor(std::min({gx[0], gx[1], gx[2]}))));
+-    const int max_x = std::min(grid_size[0] - 1, static_cast<int>(std::ceil(std::max({gx[0], gx[1], gx[2]}))));
+-    const int min_y = std::max(0, static_cast<int>(std::floor(std::min({gy[0], gy[1], gy[2]}))));
+-    const int max_y = std::min(grid_size[1] - 1, static_cast<int>(std::ceil(std::max({gy[0], gy[1], gy[2]}))));
++    // A pixel outside the snapped triangle's closed AABB cannot pass
++    // all three exact edge tests. Use ceil(min) ... floor(max) to avoid
++    // testing the surrounding ring of pixels for every tiny triangle.
++    const auto firstPixel = [](long long v) { return int((std::max(0LL, v) + SUBPIXEL - 1) / SUBPIXEL); };
++    const auto lastPixel = [](long long v, int n) { return v < 0 ? -1 : std::min(n-1, int(v / SUBPIXEL)); };
++    const int min_x = firstPixel(std::min({X[0], X[1], X[2]}));
++    const int max_x = lastPixel(std::max({X[0], X[1], X[2]}), grid_size[0]);
++    const int min_y = firstPixel(std::min({Y[0], Y[1], Y[2]}));
++    const int max_y = lastPixel(std::max({Y[0], Y[1], Y[2]}), grid_size[1]);
++    if (min_x > max_x || min_y > max_y) return;
+ 
+     const double inv_area = 1.0 / static_cast<double>(area2);
+     for (int y = min_y; y <= max_y; y++) {
+diff --git a/volume-cartographer/libs/flatboi/active.hpp b/volume-cartographer/libs/flatboi/active.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/active.hpp
+@@ -0,0 +1,46 @@
++// rank active points by a conservative stiffness proxy proportional to
++// max-eigenvalue(J Hessian) * trace(grad basis Gram) / ordinary grid value.
++// Preserve originally severe cells, and cover current compression and large
++// residuals, rather than only relying on the initial map.
++inline int update_patch(Patch& patch,const Model& m,const Eigen::MatrixXd& uv,
++                        const Eigen::MatrixXd& initial,const Eigen::VectorXd& g,double threshold,
++                        int rings,double stiffness_threshold,double pressure,int max_verts){
++  const int n=m.n,cap=std::min(max_verts,std::max(4,n/8));
++  if(cap<3)return 0;
++  std::vector<float> rank(n,0.f);
++  for(const auto& a:m.faces){
++    const auto j=m.jacobian(a,uv),k=m.jacobian(a,initial);
++    const double d=det(j),q=j.squaredNorm(),d0=det(k);
++    const double e=q*(1.+1./(d*d)),s=k.squaredNorm()*(1.+1./(d0*d0));
++    const double inv2=(q+std::sqrt(std::max(0.,q*q-4.*d*d)))*.5/(d*d);
++    const double bb=a.xx*a.xx+a.xy*a.xy+a.yy*a.yy+a.xy*a.yy;
++    const double strength=(1.+3.*inv2*inv2)*bb*a.weight*m.total_area/4.;
++    const float priority=float(std::max({e/threshold,s/threshold,strength/stiffness_threshold}));
++    if(priority>1.f)for(int v:a.vertex)rank[v]=std::max(rank[v],priority);
++  }
++  if(pressure>0.){
++    const double scale=std::sqrt(double(n)/std::max(g.squaredNorm(),1e-250))/pressure;
++    for(int i=0;i<n;++i){
++      const double v=std::sqrt(g[2*i]*g[2*i]+g[2*i+1]*g[2*i+1])*scale;
++      if(v>1.)rank[i]=std::max(rank[i],float(v));
++    }
++  }
++  for(int r=0;r<rings;++r){
++    auto padded=rank;
++    for(const auto& a:m.faces) {
++      const float z=.25f*std::max({rank[a.vertex[0]],rank[a.vertex[1]],rank[a.vertex[2]]});
++      for(int v:a.vertex)padded[v]=std::max(padded[v],z);
++    }
++    rank.swap(padded);
++  }
++  std::vector<int> top;top.reserve(cap);
++  for(int i=0;i<n;++i)if(rank[i]>0.f)top.push_back(i);
++  if(int(top.size())>cap){
++    std::nth_element(top.begin(),top.begin()+cap,top.end(),[&](int a,int b){
++      return rank[a]>rank[b]||(rank[a]==rank[b]&&a<b);
++    });top.resize(cap);
++  }
++  std::vector<unsigned char> selected(n);for(int i:top)selected[i]=1;
++  patch.prepare(m,std::move(selected),0,cap);
++  return patch.size();
++}
+diff --git a/volume-cartographer/libs/flatboi/continuous_lift.hpp b/volume-cartographer/libs/flatboi/continuous_lift.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/continuous_lift.hpp
+@@ -0,0 +1,223 @@
++#pragma once
++// Experimental harmonic halo lift for gridded surfaces. No change to the source XYZ.
++// Missing lattice samples receive ONE value shared by incident triangles; unlike
++// nearest-quad continuation this gives a continuous map across every cell edge.
++#include <Eigen/Core>
++#include <Eigen/Cholesky>
++#include <Eigen/Sparse>
++#include <Eigen/SparseCholesky>
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cmath>
++#include <iostream>
++#include <limits>
++#include <stdexcept>
++#include <vector>
++#include "vc/core/util/SurfaceMeshing.hpp"
++#include "uv_coverage.hpp"
++namespace continuous_lift {
++using Point=Eigen::Vector2d;
++using GridMesh=vc::meshing::GridMesh;
++using Face=std::array<int,3>;
++inline double det(const Point& a,const Point& b) {return a.x()*b.y()-a.y()*b.x();}
++inline Point cw(const Point& a){return Point(a.y(),-a.x());}
++struct Stats {
++  int rows=0,cols=0,missing=0,passes=0,updates=0,moved=0,nonpositive_before=0;
++  double min_signed_ratio=std::numeric_limits<double>::infinity(),max_anchor_shift=0,anchor_rms=0;
++};
++struct Plan {
++  static constexpr int halo=4;
++  int height=0, width=0, stride=0;
++  Point step;
++  std::vector<Point> xy;
++  Stats stats;
++  int index(int r,int c) const {return (r+halo)*width+c+halo;}
++  bool border(int i) const {return i<width || i>=(height-1)*width || i%width==0 || i%width==width-1;}
++  Face face(int t) const {
++    const int cell=t/2, k=cell+cell/(width-1);
++    return t%2 ? Face{k+width,k+1,k+width+1} : Face{k+width,k,k+1};
++  }
++  // A fixed convex outer rim and local positive determinants throughout the
++  // entire rectangular triangulation give a degree-one map, including holes.
++  // We still test the actual (float) mesh after interpolation.
++  void project(const std::vector<int>& anchor) {
++    const int nf=2*(height-1)*(width-1);
++    constexpr double lower=.1,shape=.04,threshold_eps=2.e-7;
++    constexpr int unlocked=8,max_passes=240;
++    std::vector<int> active;
++    const auto all=[&](){active.resize(nf);for(int t=0;t<nf;++t)active[t]=t;};
++    const auto floor=[&](const Point& a,const Point& b,const Point& c){
++      return std::max(lower,.5*shape*((b-c).squaredNorm()+(c-a).squaredNorm()+(a-b).squaredNorm()));
++    };
++    all();
++    std::vector<int> bad,next;
++    for (int pass=0;pass<max_passes;++pass) {
++      stats.passes=pass+1;
++      if (pass==unlocked)all();
++      bad.clear();
++      for(int t:active) {
++        const auto f=face(t);const auto& a=xy[f[0]];const auto& b=xy[f[1]];const auto& c=xy[f[2]];
++        const double d=det(b-a,c-a);
++        if(pass==0 && d<=0)++stats.nonpositive_before;
++        if(!std::isfinite(d))throw std::runtime_error("non-finite continuous grid");
++        if(d<floor(a,b,c)-threshold_eps)bad.push_back(t);
++      }
++      if(bad.empty()) {
++        if(active.size()==std::size_t(nf))break;
++        all();continue;
++      }
++      next.clear();
++      for(int t:bad) {
++        const auto f=face(t);
++        for (int v:f) {
++          const int r=v/width,c=v%width;
++          for(int i=std::max(0,r-1);i<=std::min(height-2,r);++i)
++            for(int j=std::max(0,c-1);j<=std::min(width-2,c);++j){
++              const int t0=2*(i*(width-1)+j);
++              next.push_back(t0);next.push_back(t0+1);
++            }
++        }
++        const Point a=xy[f[0]],b=xy[f[1]],c=xy[f[2]];
++        const double d=det(b-a,c-a),h=floor(a,b,c);
++        if(d>=h)continue;
++        Point g[3]={cw(b-c),cw(c-a),cw(a-b)};
++        double denominator=0,max_entry=0;
++        for(int j=0;j<3;++j){
++          if(border(f[j]) || (pass<unlocked && anchor[f[j]]>=0))g[j].setZero();
++          denominator+=g[j].squaredNorm();
++          max_entry=std::max(max_entry,g[j].cwiseAbs().maxCoeff());
++        }
++        if(denominator<1e-12)continue;
++        const double alpha=std::min((1.05*h-d)/denominator,.55/max_entry);
++        for(int j=0;j<3;++j) xy[f[j]]+=alpha*g[j];
++        ++stats.updates;
++      }
++      std::sort(next.begin(),next.end());
++      next.erase(std::unique(next.begin(),next.end()),next.end());
++      active.swap(next);
++    }
++    for(int t=0;t<nf;++t) {
++      const auto f=face(t); const auto& a=xy[f[0]];const auto& b=xy[f[1]];const auto& c=xy[f[2]];
++      const double d=det(b-a,c-a);
++      if(!std::isfinite(d) || d<floor(a,b,c)-threshold_eps)
++        throw std::runtime_error("continuous lift failed its determinant/shape margin; no surface written");
++      stats.min_signed_ratio=std::min(stats.min_signed_ratio,d);
++    }
++  }
++  void build(int rows,int cols,const GridMesh& coarse,const Eigen::MatrixXd& solved,int s,
++             double dx,double dy) {
++    if(rows<2||cols<2||s<2||s>1'000'000 || !(dx>0.) || !(dy>0.) ||
++      !std::isfinite(dx+dy)|| solved.rows()!=Eigen::Index(coarse.cells.size())||
++      solved.cols()!=2 || !solved.allFinite() || solved.rows()<4)
++      throw std::invalid_argument("invalid continuous lift input");
++    stride=s;step=Point(dx*stride,dy*stride);
++    auto count=[&](int d){return int((static_cast<int64_t>(d)+stride-2)/stride+1+2*halo);};
++    height=count(rows); width=count(cols);
++    const int64_t size=int64_t(height)*width;
++    if(size>4'000'000||size>6*solved.rows()+65536)
++      throw std::runtime_error("continuous lift lattice exceeds safe memory budget");
++    stats=Stats{};stats.rows=height;stats.cols=width;
++    std::vector<int> anchor(size,-1),unknown(size,-1);
++    const int n=static_cast<int>(coarse.cells.size());
++    Point center=Point::Zero(),mean=Point::Zero();
++    auto sample=[&](int i)->Point{return Point(solved(i,0)/step.x(),solved(i,1)/step.y());};
++    for (int i=0;i<n;++i) {
++      const int r=coarse.cells[i][0],c=coarse.cells[i][1];
++      if(r<0||c<0||r>=height-2*halo||c>=width-2*halo || anchor[index(r,c)]!=-1)
++        throw std::runtime_error("invalid coarse lattice cell");
++      center+=Point(c,r);mean+=sample(i);anchor[index(r,c)]=i;
++    }
++    center/=double(n);mean/=double(n);
++    Eigen::Matrix2d covariance=Eigen::Matrix2d::Zero(),cross=Eigen::Matrix2d::Zero();
++    for (int i=0;i<n;++i) {
++      const auto& cell=coarse.cells[i];
++      const Point z=Point(cell[1],cell[0])-center;
++      covariance.noalias()+=z*z.transpose();cross.noalias()+=(sample(i)-mean)*z.transpose();
++    }
++    const Eigen::Matrix2d fit=covariance.ldlt().solve(cross.transpose()).transpose();
++    if(!fit.allFinite() || !(det(fit.col(0),fit.col(1))>.15))
++      throw std::runtime_error("continuous lift has no usable global affine frame");
++    xy.resize(size);
++    for(int i=0;i<size;++i) {
++      xy[i]=mean+fit*(Point(i%width-halo,i/width-halo)-center);
++      if(anchor[i]<0 && !border(i))unknown[i]=stats.missing++;
++    }
++    if(stats.missing>500000)throw std::runtime_error("continuous lift fill exceeds workspace budget");
++    // Solve the five-point Dirichlet problem for deviations from the fitted
++    // affine map. Known samples are fixed here, as is the outer affine rim.
++    if(stats.missing) {
++      using Sparse=Eigen::SparseMatrix<double>;
++      Eigen::MatrixXd rhs=Eigen::MatrixXd::Zero(stats.missing,2);
++      std::vector<Eigen::Triplet<double>> triplets;
++      triplets.reserve(std::size_t(stats.missing)*5);
++      for(int i=0;i<size;++i)if(unknown[i]>=0) {
++        const int row=unknown[i];triplets.emplace_back(row,row,4.);
++        for (int j:{i-1,i+1,i-width,i+width}) {
++          if(unknown[j]>=0)triplets.emplace_back(row,unknown[j],-1.);
++          else if(anchor[j]>=0)rhs.row(row)+=(sample(anchor[j])-xy[j]).transpose();
++        }
++      }
++      Sparse A(stats.missing,stats.missing);A.setFromTriplets(triplets.begin(),triplets.end());
++      Eigen::SimplicialLDLT<Sparse> fac;
++      fac.compute(A);
++      if(fac.info()!=Eigen::Success)throw std::runtime_error("harmonic factorization failed");
++      const Eigen::MatrixXd solution=fac.solve(rhs);
++      if(fac.info()!=Eigen::Success || !solution.allFinite() ||
++         (A*solution-rhs).norm()>1.e-9*std::max(1.,rhs.norm()))
++        throw std::runtime_error("invalid harmonic lift residual");
++      for(int i=0;i<size;++i)if(unknown[i]>=0)xy[i]+=solution.row(unknown[i]).transpose();
++    }
++    for(int i=0;i<size;++i)if(anchor[i]>=0)xy[i]=sample(anchor[i]);
++    project(anchor);
++    double err2=0;
++    for(int i=0;i<size;++i) {
++      const int k=anchor[i];
++      xy[i]=xy[i].cwiseProduct(step);
++      if(k>=0) {
++        const Point delta=xy[i]-solved.row(k).transpose();
++        if(delta.squaredNorm()>1.e-18) {
++          ++stats.moved;stats.max_anchor_shift=std::max(stats.max_anchor_shift,delta.norm());err2+=delta.squaredNorm();
++        } else xy[i]=solved.row(k).transpose();
++      }
++    }
++    stats.anchor_rms=std::sqrt(err2/n);
++  }
++  Point sampleFine(int row,int col)const {
++    const int r=row>0?(row-1)/stride:0,c=col>0?(col-1)/stride:0;
++    const double v=double(row)/stride-r,u=double(col)/stride-c;
++    const int k=index(r,c);
++    if(u+v<=1.)return (1.-u-v)*xy[k]+u*xy[k+1]+v*xy[k+width];
++    return (u+v-1.)*xy[k+width+1]+(1.-v)*xy[k+1]+(1.-u)*xy[k+width];
++  }
++  vc::meshing::LiftedUVs lift(const GridMesh& fine)const {
++    vc::meshing::LiftedUVs out;
++    out.uvs.resize(fine.cells.size());
++    out.valid.assign(fine.cells.size(),1);
++#pragma omp parallel for schedule(static)
++    for(std::ptrdiff_t i=0;i<std::ptrdiff_t(fine.cells.size());++i){
++      const auto& cell=fine.cells[i];
++      const Point q=sampleFine(cell[0],cell[1]);
++      out.uvs[i]=cv::Vec2f(float(q.x()),float(q.y()));
++    }
++    return out;
++  }
++};
++struct GridFaces {
++  const GridMesh& m;
++  std::size_t rows()const {return m.faces.size();}
++  int cols()const {return 3;}
++  int operator()(int i,int j)const{return m.faces[i][j];}
++};
++struct GridUV {
++  const std::vector<cv::Vec2f>& uv;
++  std::size_t rows()const {return uv.size();}
++  int cols()const {return 2;}
++  float operator()(int i,int j)const{return uv[i][j];}
++};
++inline void certify(const GridMesh& fine,const std::vector<cv::Vec2f>& uv) {
++  if(uv.size()!=fine.positions.size())throw std::runtime_error("invalid output vertex count");
++  const auto quality=uv_coverage::check(GridFaces{fine},GridUV{uv});
++  if(!quality.passed)throw std::runtime_error("lifted float UVs rejected: "+quality.reason);
++}
++} // namespace continuous_lift
+diff --git a/volume-cartographer/libs/flatboi/coverage_plan.hpp b/volume-cartographer/libs/flatboi/coverage_plan.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/coverage_plan.hpp
+@@ -0,0 +1,125 @@
++#pragma once
++#include "uv_coverage.hpp"
++#include <stdexcept>
++namespace uv_coverage {
++// Cache the purely combinatorial edge cancellation for repeated checks.
++// F must outlive this plan and not change until the last check. The face
++// areas and winding are recomputed independently for every map and precision.
++template<class Faces>
++struct Plan {
++  using Edge=std::array<int,2>;
++  const Faces& f;
++  int n;
++  std::vector<Edge> contour;
++  Plan(const Faces& faces,int vertex_count):f(faces),n(vertex_count) {
++    if(n<3||f.cols()!=3||f.rows()<1||f.rows()>std::numeric_limits<int>::max()/3)
++      throw std::invalid_argument("invalid mesh dimensions");
++    std::vector<std::uint64_t> directed;
++    directed.reserve(std::size_t(f.rows())*3);
++    for(int t=0;t<f.rows();++t)for(int k=0;k<3;++k) {
++      const int i=f(t,k),j=f(t,(k+1)%3);
++      if(i<0||i>=n||j<0||j>=n||i==j)throw std::invalid_argument("invalid mesh index");
++      directed.push_back((std::uint64_t(std::min(i,j))<<33) |
++                         (std::uint64_t(std::max(i,j))<<1) | (i>j));
++    }
++    std::sort(directed.begin(),directed.end());
++    for(std::size_t p=0;p<directed.size();) {
++      const auto key=directed[p];std::size_t q=p+1;
++      while(q<directed.size()&&(directed[q]>>1)==(key>>1))++q;
++      if(q==p+1){
++        int i=int(key>>33),j=int((key>>1)&0xffffffffu);
++        if(key&1)std::swap(i,j);
++        contour.push_back({i,j});
++      }else if(q-p!=2||directed[p+1]==key){
++        throw std::invalid_argument("inconsistent mesh edge orientation");
++      }
++      p=q;
++    }
++    if(contour.empty())throw std::invalid_argument("empty boundary");
++  }
++  template<class UV> Report check(const UV& uv)const{
++    Report out;
++    auto fail = [&](const char* why, int i = -1, int j = -1) {
++        out.reason = why; out.first = i; out.second = j; return out;
++    };
++    if(uv.rows()!=n||uv.cols()!=2||!uv.allFinite())return fail("invalid UV input");
++    auto x = [&](int i) -> long double { return uv(i,0); };
++    auto y = [&](int i) -> long double { return uv(i,1); };
++    struct Edge { int low, high, change; };
++    struct Event { long double y; int id; bool start; };
++    std::vector<Edge> edges;
++    std::vector<Event> events;
++        for (int t = 0; t < f.rows(); ++t) {
++            int v[3];
++            for (int k = 0; k < 3; ++k) {
++                if (f(t,k) < 0 || f(t,k) >= uv.rows()) return fail("face index out of range", t);
++                v[k] = static_cast<int>(f(t,k));
++            }
++            const auto a = (x(v[1])-x(v[0]))*(y(v[2])-y(v[0]));
++            const auto b = (y(v[1])-y(v[0]))*(x(v[2])-x(v[0]));
++            const auto eps = 32*std::numeric_limits<long double>::epsilon()*(std::abs(a)+std::abs(b));
++            if (!(a-b > eps)) return fail("nonpositive or uncertain UV area", t);
++            ++out.faces;
++        }
++    for (const auto& edge:contour) {
++        int i = edge[0], j = edge[1];
++                ++out.boundary;
++                if (y(i) != y(j)) {
++                    const int id = static_cast<int>(edges.size());
++                    const int change = (y(i)>y(j)) ? 1 : -1;
++                    if (change == 1) std::swap(i,j);
++                    edges.push_back({i,j,change});
++                    events.push_back({y(i),id,true});
++                    events.push_back({y(j),id,false});
++                }
++    }
++    if (events.empty()) return fail("no contour");
++    std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.y < b.y; });
++    std::set<int> active;
++    struct Interval { long double lower, upper; int id; };
++    std::vector<Interval> lane;
++    for (std::size_t p = 0; p < events.size(); ) {
++        const auto lo = events[p].y;
++        while (p < events.size() && events[p].y == lo) {
++            auto e = events[p++];
++            if (e.start) active.insert(e.id); else active.erase(e.id);
++        }
++        if (p == events.size() || active.empty()) continue;
++        const auto hi = events[p].y;
++        ++out.slabs; out.max_active = std::max(out.max_active,static_cast<int>(active.size()));
++        lane.clear();
++        for (auto id:active) {
++            const auto& e = edges[id];
++            auto at = [&](long double h) {
++                if (h == y(e.low)) return x(e.low);
++                if (h == y(e.high)) return x(e.high);
++                return x(e.low)+(x(e.high)-x(e.low))*((h-y(e.low))/(y(e.high)-y(e.low)));
++            };
++            const auto l=at(lo), u=at(hi);
++            if (!std::isfinite(l) || !std::isfinite(u)) return fail("unresolved contour coordinate", id);
++            lane.push_back({l,u,id});
++        }
++        std::sort(lane.begin(),lane.end(),[](const Interval& a,const Interval& b) {
++            return a.lower == b.lower ? a.upper < b.upper : a.lower < b.lower;
++        });
++        int covers = 0;
++        for (std::size_t k = 0; k < lane.size(); ++k) {
++            const auto& z = lane[k];
++            if (k) {
++                const auto& w = lane[k-1];
++                if (w.upper > z.upper) return fail("proper contour crossing", edges[w.id].low,edges[z.id].low);
++                if (w.upper == z.upper && w.lower == z.lower)
++                    return fail("coincident nonhorizontal contour", edges[w.id].low,edges[z.id].low);
++            }
++            covers += edges[z.id].change;
++            out.max_coverage = std::max(out.max_coverage, covers);
++            if (covers > 1 || covers < 0) return fail("invalid winding count", edges[z.id].low,edges[z.id].high);
++        }
++        if (covers != 0) return fail("contour did not close");
++    }
++    if (!active.empty() || out.max_coverage != 1) return fail("unresolved contour");
++    out.passed = true; out.reason = "no positive-area overlap detected";
++    return out;
++}
++}; // Plan
++} // namespace uv_coverage
+diff --git a/volume-cartographer/libs/flatboi/descent.inc.hpp b/volume-cartographer/libs/flatboi/descent.inc.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/descent.inc.hpp
+@@ -0,0 +1,49 @@
++  // Restricted Newton contact solve. Preserve the ordinary result exactly
++  // when it meets the existing residual threshold. On numerical failure,
++  // change only the search metric, never the objective or its acceptance.
++  // Every retry uses the SAME gradient; D is positive per-variable scaling.
++  // Solve (H + mu D) d = rhs, check its residual, and insist on descent.
++  // Damping the search metric is distinct from changing the source metric.
++  Eigen::VectorXd contact_direction(const Eigen::VectorXd& rhs,double reference,
++                                    int& attempts,double& peak) {
++    if(!size()||rhs.size()!=2*size()||!rhs.allFinite()||!(reference>0.)||!std::isfinite(reference))
++      throw std::runtime_error("Nonfinite contact system");
++    try {
++      factorize(false);
++      Eigen::VectorXd d=solve(rhs);
++      const double prod=d.dot(rhs);
++      if((prod>0.&&std::isfinite(prod)) || rhs.cwiseAbs().maxCoeff()==0.)return d;
++    }catch(const std::runtime_error&){
++      // The unmodified solver rejected this direction. Do not consume it.
++    }
++    if(block.rows()!=rhs.size()||!block.coeffs().allFinite())
++      throw std::runtime_error("Invalid contact Hessian");
++    const Eigen::VectorXd diag=block.diagonal();
++    if(!diag.allFinite()||diag.minCoeff()<=0.)
++      throw std::runtime_error("Nonpositive contact curvature");
++    const Eigen::VectorXd scale=diag.cwiseMax(reference);
++    // Keep the original 1e-5 relative residual bound including in the
++    // presence of extreme barrier curvature. Refine residuals first, then
++    // add monotonically increasing diagonal damping if needed.
++    const double tolerance=1.e-5*std::max(rhs.norm(),1.e-18);
++    for(double mu:{0.,1.e-12,1.e-10,1.e-8,1.e-6,1.e-4,1.e-2}){
++      ++attempts;peak=std::max(peak,mu);
++      block.diagonal()=diag+mu*scale;
++      llt.factorize(block);
++      if(llt.info()!=Eigen::Success)continue;
++      Eigen::VectorXd d=llt.solve(rhs);
++      for(int pass=0;pass<3;++pass) {
++        if(llt.info()!=Eigen::Success||!d.allFinite())break;
++        Eigen::VectorXd residual=rhs-block.selfadjointView<Eigen::Lower>()*d;
++        const double check=residual.norm(),curvature=rhs.dot(d);
++        if(!std::isfinite(check))break;
++        if(check<=tolerance&&curvature>0.&&std::isfinite(curvature))return d;
++        if(pass<2){
++          const Eigen::VectorXd correction=llt.solve(residual);
++          if(!correction.allFinite())break;
++          d+=correction;
++        }
++      }
++    }
++    throw std::runtime_error("All checked contact solves failed");
++  }
+diff --git a/volume-cartographer/libs/flatboi/flatboi.cpp b/volume-cartographer/libs/flatboi/flatboi.cpp
+--- a/volume-cartographer/libs/flatboi/flatboi.cpp
++++ b/volume-cartographer/libs/flatboi/flatboi.cpp
+@@ -2,6 +2,9 @@
+ #include <igl/slim.h>
+ #include <igl/MappingEnergyType.h>
+ #include <igl/boundary_loop.h>
++#include "grid_lbfgs.hpp"
++#include "uv_coverage.hpp"
++#include "recover.hpp"
+ 
+ #include <Eigen/Core>
+ #include <Eigen/Geometry>
+@@ -23,6 +26,7 @@
+ #include <array>
+ #include <chrono>
+ #include <iomanip>
++#include <exception>
+ #include <csignal>
+ #include <sstream>
+ 
+@@ -35,6 +39,10 @@
+ #include "vc/core/util/QuadSurface.hpp"
+ #include "vc/core/util/StoreToolOptions.hpp"
+ #include "vc/core/util/SurfaceMeshing.hpp"
++#include "continuous_lift.hpp"
++#include "native_guard.hpp"
++#include "vc/core/util/uv_chart/chart.hpp"
++#include "snap_separation.hpp"
+ #include <vc_object_store/Uuid.hpp>
+ 
+ #include <unistd.h>
+@@ -349,6 +357,8 @@
+ // ------------------------------
+ struct Flatboi {
+   // Names the energy and heatmap files: <parent>/<stem>_*.
++  bool verified_grid_endpoint = false;
++  std::optional<nlohmann::json> accepted_endpoint;
+   std::string report_path;
+   int max_iter = 50;
+   // Relative-energy convergence tolerance; <=0 disables early-stop.
+@@ -357,13 +367,12 @@
+   Eigen::MatrixXd V;          // #V x 3
+   Eigen::MatrixXi F;          // #F x 3
+   Eigen::MatrixXd TC;         // #TC x 2
+-  Eigen::MatrixXi FTC;        // #F x 3
+ 
+   // An in-memory mesh with per-vertex initial UVs.
+   Flatboi(Eigen::MatrixXd V_, Eigen::MatrixXi F_, Eigen::MatrixXd TC_, int max_iter_,
+           igl::MappingEnergyType energy_, const std::string& report_path_)
+     : report_path(report_path_), max_iter(max_iter_), energy(energy_),
+-      V(std::move(V_)), F(std::move(F_)), TC(std::move(TC_)), FTC(F) {
++      V(std::move(V_)), F(std::move(F_)), TC(std::move(TC_)) {
+     if(V.rows() == 0 || F.rows() == 0) throw std::runtime_error("Empty mesh.");
+   }
+ 
+@@ -375,13 +384,8 @@
+   }
+ 
+   void original_ic(Eigen::VectorXi& bnd, Eigen::MatrixXd& bnd_uv, Eigen::MatrixXd& uv) const {
+-    uv.setZero(V.rows(), 2);
+-    for (int t = 0; t < F.rows(); ++t)
+-      for (int v = 0; v < F.cols(); ++v) {
+-        int vi  = F(t,v);
+-        int tci = FTC(t,v);
+-        uv.row(vi) = TC.row(tci);
+-      }
++    // meshGrid emits one texture coordinate per referenced vertex.
++    uv = TC;
+     bnd = generate_boundary();
+     bnd_uv.resize(bnd.size(), 2);
+     for (int i = 0; i < bnd.size(); ++i) bnd_uv.row(i) = uv.row(bnd(i));
+@@ -446,7 +450,7 @@
+       if (per_vertex) {
+         tri2d.row(0)=uv_in.row(F(t,0)); tri2d.row(1)=uv_in.row(F(t,1)); tri2d.row(2)=uv_in.row(F(t,2));
+       } else {
+-        tri2d.row(0)=TC.row(FTC(t,0));  tri2d.row(1)=TC.row(FTC(t,1));  tri2d.row(2)=TC.row(FTC(t,2));
++        tri2d.row(0)=TC.row(F(t,0));  tri2d.row(1)=TC.row(F(t,1));  tri2d.row(2)=TC.row(F(t,2));
+       }
+ 
+       double L2,G,A3,A2; triangle_stretch(tri3d,tri2d,L2,G,A3,A2);
+@@ -466,6 +470,98 @@
+     }
+     double area_err=0.0; for (double v: per_tri_area) area_err += v; area_err /= std::max(1, T);
+     return {l2_mean, l2_median, linf, area_err};
++  }
++
++  // Optional research solver; source geometry and file IO are unchanged.
++  std::pair<Eigen::MatrixXd, std::vector<double>>
++  grid_lbfgs_run(WBLogger* wblog, bool allow_budget, cv::Vec2f grid_scale, bool direct) {
++    if (energy != igl::MappingEnergyType::SYMMETRIC_DIRICHLET)
++      throw std::runtime_error("--grid-lbfgs requires symmetric_dirichlet");
++    // This solver has no boundary penalty or constraints. A nonempty
++    // meshGrid always has a boundary, so do not construct the unused loop.
++    const Eigen::MatrixXd& uv = TC;
++    // These starting stretch statistics are only consumed by the optional logger.
++    if (wblog) {
++      auto [l2m, l2med, linf, area] = stretch_metrics(uv);
++      wblog->log_stretch(l2m, l2med, linf, area, 0);
++    }
++    std::vector<double> energies;
++    auto on_step = [&](const research_sd::Step& step) {
++      // Preserve flatboi's existing SLIM energy normalization (minimum 8).
++      const double e = 2.0 * step.energy;
++      energies.push_back(e);
++      std::cout << "[Grid " << step.iteration << "] E = " << e << std::endl;
++      std::cout << "PROGRESS " << step.iteration << "/" << max_iter << std::endl;
++      if (wblog) wblog->log_energy(e, step.iteration);
++    };
++    research_sd::GridStats swift_stats;
++    auto result = research_sd::solve_grid(V,F,uv,max_iter,conv_tol,1e-6,on_step,research_sd::GridOptions{},swift_stats);
++    const bool minimum = !result.history.empty() &&
++      std::isfinite(result.history.back().energy) &&
++      std::abs(result.history.back().energy-4.0) <= 1e-11;
++    const bool budget = result.reason == "iteration limit" && allow_budget &&
++      result.history.size()>1 && result.history.back().energy < result.history.front().energy;
++    if (result.reason != "relative-energy tolerance" && !minimum && !budget)
++      throw std::runtime_error("grid solver did not converge: " + result.reason);
++    if (budget)
++      std::cerr << "warning: accepted for quality checks at iteration limit; not converged\n";
++    if (result.history.empty() || !std::isfinite(result.history.back().energy) ||
++        result.history.back().energy > result.history.front().energy*(1.0+1e-13))
++      throw std::runtime_error("grid solver energy check failed");
++    research_sd::recovery::Options recovery_options;
++    recovery_options.polish_steps=140;
++    recovery_options.polish_rings=7;
++    recovery_options.max_patch=95000;
++    const auto clearance = research_sd::recovery::repair(V,F,uv,result.uv,recovery_options);
++    std::cout << "QUALITY clearance: " << clearance.reason
++              << "; initial crossings=" << clearance.first_crossings
++              << "; local updates=" << clearance.local_steps
++              << "; seconds=" << clearance.seconds << "\n";
++    if (!clearance.accepted) throw std::runtime_error("grid coverage rejection: " + clearance.reason);
++    snap_separation::Report snapped;
++    snapped.final=clearance.final;
++    if (direct) snapped=snap_separation::repair(V,F,result.uv,grid_scale,clearance.raw,clearance.start,clearance.final);
++    const bool repaired = clearance.first_crossings > 0 || clearance.max_motion > 0 || snapped.activated;
++    const double final_e = repaired ? 2*snapped.final : energies.back();
++    if (!std::isfinite(final_e) || final_e>energies.front()*(1.+1.e-13) || (budget && !(final_e < energies.front())))
++      throw std::runtime_error("grid recovery failed to preserve a strict objective improvement");
++    // A recovered result is a separate endpoint, not an optimizer iteration.
++    nlohmann::json endpoint = {{"method","stable_grid_lbfgs"},{"solver_reason",result.reason},
++      {"strictly_converged",result.reason=="relative-energy tolerance" || minimum},
++      {"iteration_limit_accepted",budget},{"outer_steps",result.history.back().iteration},{"warm_local_steps",swift_stats.local_steps},
++      {"initial_energy",energies.front()},{"before_recovery",energies.back()},
++      {"final_energy",final_e},{"extra_endpoint",repaired},{"coverage",clearance.reason},
++      {"crossings_before",clearance.first_crossings},{"passes",clearance.passes},
++      {"local_steps",clearance.local_steps},{"local_constraints",clearance.new_constraints},
++      {"max_local_vertices",clearance.max_patch},{"max_shift",clearance.max_motion},
++      {"min_gap",clearance.min_gap},{"recovery_s",clearance.seconds}};
++    endpoint["recovery_solve_retries"]=clearance.solve_retries;
++    endpoint["recovery_max_damping"]=clearance.max_damping;
++    endpoint["polish_budget_per_pass"]=recovery_options.polish_steps;
++    endpoint["polish_rings"]=recovery_options.polish_rings;
++    endpoint["split_trace"]={{"nodes",swift_stats.trace_nodes},{"parts",swift_stats.trace_parts},
++        {"extra",swift_stats.trace_extra},{"backtracks",swift_stats.backtracks},{"checks",swift_stats.stop_checks},
++        {"deferred",swift_stats.stop_deferred},{"rescues",swift_stats.rescues}};
++    endpoint["polish"]={{"accepted",clearance.polished},{"steps",clearance.polish_steps},
++        {"passes",clearance.polish_passes},{"closures",clearance.closure_passes}};
++    endpoint["strict_stop_scope"]="unconstrained solver only, before any clearance or snap correction";
++    endpoint["snap_separation"]={{"activated",snapped.activated},{"vertices",snapped.moved},
++        {"pairs",snapped.pairs},{"cycles",snapped.cycles},{"minimum_projected",snapped.min_projected},
++        {"margin",snapped.margin},{"max_motion",snapped.max_motion},{"seconds",snapped.seconds},
++        {"energy_before",2*clearance.final},{"energy_after",final_e}};
++    accepted_endpoint = std::move(endpoint);
++    if (repaired) energies.push_back(final_e);
++    auto [final_mean, final_median, final_max, final_area] = stretch_metrics(result.uv);
++    std::cout << "Grid L-BFGS stopped: " << result.reason << "\n"
++              << "Final stretch -- L2(mean): " << final_mean
++              << ", L2(median): " << final_median << ", Linf: " << final_max
++              << ", Area Error: " << final_area << std::endl;
++    if (wblog) wblog->log_stretch(final_mean, final_median, final_max, final_area,
++                                 result.history.back().iteration);
++    // recovery::repair explicitly verified this exact array in both double and
++    // single precision, including the early-exit, no-contact case.
++    verified_grid_endpoint = true;
++    return {std::move(result.uv), std::move(energies)};
+   }
+ 
+   // Run SLIM from the mesh's own UVs.
+@@ -600,15 +696,8 @@
+ 
+   struct Raster {
+     int W=0, H=0;
+-    std::vector<unsigned char> R,G,B,A;
+-    std::vector<double> Z;
+-    Raster(){}
+-    Raster(int w,int h): W(w),H(h),R(w*h,0),G(w*h,0),B(w*h,0),A(w*h,255),Z(w*h,-std::numeric_limits<double>::infinity()){}
+-    inline int idx(int x,int y) const { return y*W + x; }
+-    inline void plot(int x,int y, const Eigen::RowVector3i& c, double z){
+-      const int i = idx(x,y);
+-      if(z >= Z[i]){ R[i]= (unsigned char)c[0]; G[i]=(unsigned char)c[1]; B[i]=(unsigned char)c[2]; A[i]=255; Z[i]=z; }
+-    }
++    std::vector<std::uint8_t> rgb;
++    Raster(int w,int h): W(w), H(h), rgb(std::size_t(w) * h * 3, 0) {}
+   };
+ 
+   static inline bool barycentric(const Eigen::Vector2d& p,
+@@ -631,28 +720,15 @@
+     std::ofstream os(out_ppm, std::ios::binary);
+     if(!os) return false;
+     os << "P6\n" << img.W << " " << img.H << "\n255\n";
+-    for(int y=0;y<img.H;++y) for(int x=0;x<img.W;++x){
+-      const int i = img.idx(x,y);
+-      os.put((char)img.R[i]); os.put((char)img.G[i]); os.put((char)img.B[i]);
+-    }
++    os.write(reinterpret_cast<const char*>(img.rgb.data()), std::streamsize(img.rgb.size()));
+     os.close();
+     return (bool)os;
+   }
+ 
+   // Returns true on success.
+   static bool write_image_png(const fs::path& out_png, const Raster& img){
+-    std::vector<std::uint8_t> rgb(std::size_t(img.W) * img.H * 3);
+-    std::size_t next = 0;
+-    for(int y=0;y<img.H;++y){
+-      for(int x=0;x<img.W;++x){
+-        const int i = img.idx(x,y);
+-        rgb[next++] = img.R[i];
+-        rgb[next++] = img.G[i];
+-        rgb[next++] = img.B[i];
+-      }
+-    }
+     try {
+-      vcr::sources::writeImage(out_png, {rgb.data(), "|u1", img.H, img.W, 3});
++      vcr::sources::writeImage(out_png, {img.rgb.data(), "|u1", img.H, img.W, 3});
+       return true;
+     } catch (const std::exception& error) {
+       std::cerr << "PNG write failed: " << error.what() << "\n";
+@@ -773,12 +849,41 @@
+   auto L2_rng=fix_range(L2_lo,L2_hi), Li_rng=fix_range(Li_lo,Li_hi), K_rng=fix_range(K_lo,K_hi);
+   const double logA_den = (logA_abs_max>0.0)? logA_abs_max : 1.0;
+ 
+-  auto rasterize_metric = [&](const std::vector<double>& metric,
+-                              bool signed_diverging, double m_lo, double m_hi,
+-                              fs::path out_path)->fs::path{
+-    Raster img(W,H);
+-    const int SS = std::max(1, cfg.supersample);
+-
++  // Sample the same UV triangles once for all four maps. Most pixels
++  // have only one owner. Only genuine z-order disagreements require four
++  // indices; keep each channel's original >= tie-break and |log(area)| rule.
++  const int SS = std::max(1, cfg.supersample);
++  std::vector<int> owner(std::size_t(W) * H, -1);
++  std::vector<std::array<int,4>> mixed;
++  const std::array<const std::vector<double>*,4> metrics = {&m_L2,&m_Linf,&m_kappa,&m_logA};
++  const auto depth = [&](int t, int k) {
++    if (t < 0) return -std::numeric_limits<double>::infinity();
++    const double v = (*metrics[k])[t];
++    return k == 3 ? std::abs(v) : v;
++  };
++  const auto claim = [&](int& index, int t) {
++    if (index == -1 && !(std::isnan(m_L2[t]) || std::isnan(m_Linf[t]) ||
++                        std::isnan(m_kappa[t]) || std::isnan(m_logA[t]))) {
++      index = t;
++      return;
++    }
++    if (index < -1) {
++      auto& winners = mixed[-2 - index];
++      for (int k=0; k<4; ++k)
++        if (depth(t,k) >= depth(winners[k],k)) winners[k] = t;
++    } else {
++      std::array<int,4> winners;
++      for (int k=0; k<4; ++k) winners[k] = (depth(t,k) >= depth(index,k)) ? t : index;
++      if (winners[0]==winners[1] && winners[0]==winners[2] && winners[0]==winners[3])
++        index = winners[0];
++      else {
++        if (mixed.size() >= std::size_t(std::numeric_limits<int>::max()-1))
++          throw std::overflow_error("heatmap index overflow");
++        index = -2 - int(mixed.size());
++        mixed.push_back(winners);
++      }
++    }
++  };
+     for(int t=0;t<T;++t){
+       Eigen::Vector2d a = uv_to_px(UV.row(F(t,0)));
+       Eigen::Vector2d b = uv_to_px(UV.row(F(t,1)));
+@@ -794,29 +899,47 @@
+ 
+       for(int y=y0; y<=y1; ++y){
+         for(int x=x0; x<=x1; ++x){
+-          double cov = 0.0;
+-          for(int sy=0; sy<SS; ++sy){
++          // Only the event 'any covered sample' matters in the existing renderer.
++          bool covered = false;
++          for(int sy=0; sy<SS && !covered; ++sy){
+             for(int sx=0; sx<SS; ++sx){
+               const double px = x + (SS==1 ? 0.5 : ((sx+0.5)/SS));
+               const double py = y + (SS==1 ? 0.5 : ((sy+0.5)/SS));
+               double w0,w1,w2;
+-              if(barycentric(Eigen::Vector2d(px,py), a,b,c, w0,w1,w2)) cov += 1.0;
++              if(barycentric(Eigen::Vector2d(px,py), a,b,c, w0,w1,w2)) {
++                covered = true;
++                break;
++              }
+             }
+           }
+-          if(cov <= 0.0) continue;
+-
+-          Eigen::RowVector3i rgb;
+-          const double denom = (m_hi - m_lo);
+-          if(signed_diverging){
+-            const double xnorm = std::max(-1.0, std::min(1.0, metric[t] / logA_den));
+-            rgb = cm_diverging(xnorm);
+-          }else{
+-            const double tnorm = clamp01( (metric[t] - m_lo) / ((denom!=0.0)?denom:1.0) );
+-            rgb = cm_rainbow(tnorm);
+-          }
+-          img.plot(x,y,rgb, signed_diverging ? std::abs(metric[t]) : metric[t]);
++          if (covered) claim(owner[std::size_t(y)*W+x], t);
+         }
+       }
++    }
++
++  auto rasterize_metric = [&](int k, double m_lo, double m_hi, fs::path out_path)->fs::path{
++    Raster img(W,H);
++    const auto& metric = *metrics[k];
++    const double denom = m_hi - m_lo;
++    int last = -1;
++    Eigen::RowVector3i rgb(0,0,0);
++    for (std::size_t i=0; i<owner.size(); ++i) {
++      const int ix = owner[i];
++      const int t = ix < -1 ? mixed[-2-ix][k] : ix;
++      if (t < 0) continue;
++      if (t != last) {
++        if (k == 3) {
++          const double xnorm = std::max(-1.0, std::min(1.0, metric[t] / logA_den));
++          rgb = cm_diverging(xnorm);
++        } else {
++          const double tnorm = clamp01( (metric[t] - m_lo) / ((denom!=0.0)?denom:1.0) );
++          rgb = cm_rainbow(tnorm);
++        }
++        last = t;
++      }
++      img.rgb[3*i+0] = static_cast<std::uint8_t>(rgb[0]);
++      img.rgb[3*i+1] = static_cast<std::uint8_t>(rgb[1]);
++      img.rgb[3*i+2] = static_cast<std::uint8_t>(rgb[2]);
+     }
+ 
+     if(!write_image_png(out_path, img)){
+@@ -839,10 +962,21 @@
+   fs::path pKap = base; pKap += "_heat_kappa.png";
+   fs::path pLA  = base; pLA  += "_heat_logarea.png";
+ 
+-  pL2  = rasterize_metric(m_L2,   false, L2_rng.first, L2_rng.second, pL2);
+-  pLi  = rasterize_metric(m_Linf, false, Li_rng.first, Li_rng.second, pLi);
+-  pKap = rasterize_metric(m_kappa,false, K_rng.first , K_rng.second , pKap);
+-  pLA  = rasterize_metric(m_logA, true , 0.0        , 0.0          , pLA);
++  // Share the read-only winner map. The four output buffers and filenames
++  // are independent. Limit total workers explicitly; no nested BLAS teams.
++  const char* heat_threads=std::getenv("FLATBOI_HEAT_THREADS");
++  const int workers=heat_threads && heat_threads[0]>='1' && heat_threads[0]<='4' &&
++                    !heat_threads[1] ? heat_threads[0]-'0' : 1;
++  std::array<fs::path,4> chart_paths{pL2,pLi,pKap,pLA};
++  const std::array<std::pair<double,double>,4> ranges{L2_rng,Li_rng,K_rng,std::pair{0.,0.}};
++  std::array<std::exception_ptr,4> errors;
++#pragma omp parallel for num_threads(workers) schedule(static) if(workers>1)
++  for(int k=0;k<4;++k) {
++    try { chart_paths[k]=rasterize_metric(k,ranges[k].first,ranges[k].second,chart_paths[k]); }
++    catch (...) { errors[k]=std::current_exception(); }
++  }
++  for(const auto& error:errors) if(error)std::rethrow_exception(error);
++  pL2=chart_paths[0];pLi=chart_paths[1];pKap=chart_paths[2];pLA=chart_paths[3];
+ 
+   {
+     std::ofstream os(base.string() + "_heat_ranges.txt");
+@@ -888,6 +1022,12 @@
+ // the decimated mesh.
+ namespace surface_mode {
+ 
++struct PendingChart {
++  std::vector<vc::pullback::Point> points;
++  std::size_t active = 0, faces = 0;
++  cv::Vec2i size;
++};
++
+ struct Options {
+   int iters = 50;
+   igl::MappingEnergyType energy = igl::MappingEnergyType::SYMMETRIC_DIRICHLET;
+@@ -895,14 +1035,21 @@
+   double conv_tol = 0.0;
+   float keep_percent = 100.0f;
+   bool inpaint = false;
++  bool grid_lbfgs = false;
++  bool fallback_slim = false;
++  bool accept_budget_result = false;
++  bool safe_lift = false;
++  bool save_chart = false;
+ };
+ 
+ // The flattened surface, or nullptr when SLIM diverged. Energies and heatmaps
+ // are named after `report_path`.
+ static std::unique_ptr<QuadSurface> flatten(QuadSurface& surface, const Options& opt,
+-                                            const fs::path& report_path, const std::string& run_name)
++                                            const fs::path& report_path, const std::string& run_name, PendingChart* chart = nullptr)
+ {
+-  cv::Mat_<cv::Vec3f> full = surface.rawPoints().clone();
++  // Ordinary meshing is read-only. Keep the original protected when filling holes.
++  cv::Mat_<cv::Vec3f> full = surface.rawPoints();
++  if (opt.inpaint) full=full.clone();
+ 
+   // Initial UVs are positions in the full grid scaled by 1/scale. A decimated
+   // cell (r, c) sits at (r, c) * stride in the full grid: without the stride the
+@@ -926,7 +1073,7 @@
+     }
+   }
+ 
+-  const auto coarse_mesh = vc::meshing::meshGrid(coarse);
++  auto coarse_mesh = vc::meshing::meshGrid(coarse);
+   if (coarse_mesh.faces.empty()) throw std::runtime_error("the surface has no valid quads");
+   Eigen::MatrixXd V(coarse_mesh.positions.size(), 3), TC(coarse_mesh.positions.size(), 2);
+   for (std::size_t i = 0; i < coarse_mesh.positions.size(); ++i) {
+@@ -942,7 +1089,36 @@
+   Flatboi fb(std::move(V), std::move(F), std::move(TC), opt.iters, opt.energy, report_path.string());
+   fb.conv_tol = opt.conv_tol;
+   WBLogger wblog(run_name, opt.iters);
+-  auto [uv_out, energies] = fb.slim_run(wblog.enabled() ? &wblog : nullptr);
++  if (opt.grid_lbfgs) native_guard::source(fb.V,fb.F,fb.TC);
++  auto run_solver = [&]() -> std::pair<Eigen::MatrixXd,std::vector<double>> {
++    auto* log = wblog.enabled() ? &wblog : nullptr;
++    if (opt.grid_lbfgs) {
++      try {
++        auto answer = fb.grid_lbfgs_run(log, opt.accept_budget_result, scale, !decimating);
++        if (!fb.verified_grid_endpoint)
++          throw std::runtime_error("missing solver coverage verification");
++        std::cout << "QUALITY solver: double and float coverage passed (" << fb.F.rows() << " faces)\n";
++        return answer;
++      } catch (const std::runtime_error& e) {
++        // Never silently launch an unbounded factorization on a large input.
++        if (!opt.fallback_slim || fb.V.rows()>100000) throw;
++        std::cerr << "warning: grid solver rejected (" << e.what()
++                  << "); explicitly requested fallback to ordinary SLIM\n";
++      }
++    }
++    auto answer = fb.slim_run(log);  // slim_run initializes UV from fb.TC, which grid_lbfgs_run never modifies.
++    if (opt.grid_lbfgs) {
++      const auto check=uv_coverage::check(fb.F,answer.first);
++      if (!check.passed || answer.second.empty() || !std::isfinite(answer.second.back()) ||
++          answer.second.back()>answer.second.front()*(1.+1.e-13))
++        throw std::runtime_error("ordinary SLIM fallback rejected: "+check.reason);
++      fb.accepted_endpoint=nlohmann::json{{"method","slim_fallback"},{"restart","source_lattice"},
++           {"final_energy",answer.second.back()},{"initial_energy",answer.second.front()},
++           {"solver_steps",answer.second.size()-1},{"coverage",check.reason}};
++    }
++    return answer;
++  };
++  auto [uv_out, energies] = run_solver();
+   bool diverged = !uv_out.allFinite();
+   for (std::size_t k = 1; k < energies.size() && !diverged; ++k) diverged = !std::isfinite(energies[k]);
+   if (diverged) {
+@@ -960,34 +1136,127 @@
+     wblog.finish();
+   }
+ 
++  // No subsequent step needs the solver's dense source copies.
++  fb.V.resize(0,3);fb.F.resize(0,3);fb.TC.resize(0,2);
+   // The flattened mesh at full resolution.
+-  const auto fine_mesh = decimating ? vc::meshing::meshGrid(full) : coarse_mesh;
+-  std::vector<cv::Vec2f> uvs(fine_mesh.positions.size());
+-  std::vector<uint8_t> uv_valid(fine_mesh.positions.size(), 1);
++  auto fine_mesh = decimating ? vc::meshing::meshGrid(full) : std::move(coarse_mesh);
++  std::vector<cv::Vec2f> uvs;
++  std::vector<uint8_t> uv_valid;
+   if (decimating) {
+     std::vector<cv::Vec2d> coarse_uvs(coarse_mesh.cells.size());
+     for (std::size_t i = 0; i < coarse_uvs.size(); ++i) coarse_uvs[i] = cv::Vec2d(uv_out(i, 0), uv_out(i, 1));
+-    auto lifted = vc::meshing::liftGridUVs(fine_mesh, coarse, coarse_mesh, coarse_uvs, stride);
++    const auto make_lift = [&]() -> vc::meshing::LiftedUVs {
++      if (!opt.safe_lift)
++        return vc::meshing::liftGridUVs(fine_mesh, coarse, coarse_mesh, coarse_uvs, stride);
++      continuous_lift::Plan plan;
++      plan.build(full.rows,full.cols,coarse_mesh,uv_out,stride,uv_fac_x,uv_fac_y);
++      auto out = plan.lift(fine_mesh);
++      continuous_lift::certify(fine_mesh,out.uvs);
++      const auto& info = plan.stats;
++      const nlohmann::json record = {{"method","continuous_lift"},{"stride",stride},
++          {"solver_reports_precede_lift",true},{"input_triangles",fine_mesh.faces.size()},
++          {"vertices",out.uvs.size()},{"lattice_rows",info.rows},{"lattice_columns",info.cols},
++          {"missing_samples",info.missing},{"projection_passes",info.passes},{"local_updates",info.updates},
++          {"nonpositive_before_projection",info.nonpositive_before},{"min_signed_ratio",info.min_signed_ratio},
++          {"moved_solver_samples",info.moved},{"max_shift_vox",info.max_anchor_shift},
++          {"rms_shift_vox",info.anchor_rms},{"float_coverage_check","passed"}};
++      const auto filename=report_path.parent_path()/(report_path.stem().string()+"_lift.json");
++      std::ofstream os(filename);os << record.dump(2) << "\n";os.close();
++      if (!os)throw std::runtime_error("cannot persist lift diagnostics");
++      std::cout << "QUALITY continuous lift: " << fine_mesh.faces.size() << " triangles; "
++                << info.moved << " changed solver samples; min signed ratio=" << info.min_signed_ratio
++                << "; float coverage passed. Energies and heatmaps describe the pre-lift solver.\n";
++      return out;
++    };
++    auto lifted = make_lift();
+     uvs = std::move(lifted.uvs);
+     uv_valid = std::move(lifted.valid);
+   } else {
++    uvs.resize(fine_mesh.positions.size());
+     for (std::size_t i = 0; i < uvs.size(); ++i) uvs[i] = cv::Vec2f(float(uv_out(i, 0)), float(uv_out(i, 1)));
+   }
+   std::vector<vc::meshing::UvFace> faces;
+   faces.reserve(fine_mesh.faces.size());
+-  for (const auto& f : fine_mesh.faces)
+-    if (uv_valid[f[0]] && uv_valid[f[1]] && uv_valid[f[2]])
+-      faces.push_back({{f[0], f[1], f[2]}, {f[0], f[1], f[2]}});
+-  // The rasterizer keeps the first face to claim a pixel, and a continued
+-  // border can overlap the interior in UV space.
+-  if (decimating)
+-    std::stable_partition(faces.begin(), faces.end(), [&](const vc::meshing::UvFace& f) {
+-      const cv::Vec2i sum = fine_mesh.cells[f.v[0]] + fine_mesh.cells[f.v[1]] + fine_mesh.cells[f.v[2]];
+-      return loc_valid(coarse, cv::Vec2d(sum) / (3.0 * stride));
+-    });
++  // meshGrid visits each unit cell's two triangles together. Their
++  // centroids are strictly interior, hence belong to the same coarse cell
++  // floor((row,col)/stride). Queue only the continuations, retaining the
++  // original stable order both inside and outside the decimated domain.
++  if (decimating) {
++    cv::Mat_<uint8_t> inside(coarse.rows, coarse.cols, uint8_t(0));
++    for (int r=0; r+1<coarse.rows; ++r)
++      for (int c=0; c+1<coarse.cols; ++c)
++        inside(r,c)=loc_valid(coarse, cv::Vec2d(r,c));
++    std::vector<vc::meshing::UvFace> outside;
++    for (std::size_t k=0; k<fine_mesh.faces.size(); k+=2) {
++      const auto origin = fine_mesh.cells[fine_mesh.faces[k][1]];
++      auto& dest = inside(origin[0]/stride, origin[1]/stride) ? faces : outside;
++      for (std::size_t j=k; j<k+2; ++j) {
++        const auto& f = fine_mesh.faces[j];
++        if (uv_valid[f[0]] && uv_valid[f[1]] && uv_valid[f[2]])
++          dest.push_back({{f[0],f[1],f[2]}, {f[0],f[1],f[2]}});
++      }
++    }
++    faces.insert(faces.end(),outside.begin(),outside.end());
++  } else {
++    for (const auto& f : fine_mesh.faces)
++      faces.push_back({{f[0],f[1],f[2]}, {f[0],f[1],f[2]}});
++  }
+   if (faces.size() != fine_mesh.faces.size())
+     std::cerr << "warning: " << (fine_mesh.faces.size() - faces.size()) << " triangle(s) had no flattened UVs\n";
+ 
++  // Verify the actual float32 UVs after lifting. Even a valid double
++  // solver map does not establish validity after extrapolating the border.
++  if (opt.grid_lbfgs || opt.safe_lift || chart) {
++    if (faces.size()!=fine_mesh.faces.size() || uvs.size()!=fine_mesh.positions.size())
++      throw std::runtime_error("incomplete fine surface after lifting");
++    struct FineFaces {
++      const std::vector<vc::meshing::UvFace>& a;
++      std::size_t rows() const {return a.size();}
++      int cols() const {return 3;}
++      int operator()(int i,int k) const {return a[i].v[k];}
++    };
++    struct FineUV {
++      const std::vector<cv::Vec2f>& a;
++      std::size_t rows() const {return a.size();}
++      int cols() const {return 2;}
++      float operator()(int i,int k) const {return a[i][k];}
++    };
++    // A lifted or fallback mesh has changed coordinates or topology. A
++    // one-to-one direct conversion to float was already checked by repair.
++    if (decimating || !fb.verified_grid_endpoint) {
++      const auto check = uv_coverage::check(FineFaces{faces},FineUV{uvs});
++      if (!check.passed)
++        throw std::runtime_error("final UV rejected: " + check.reason);
++    }
++    const auto snap=native_guard::snapped(FineFaces{faces},FineUV{uvs},scale,decimating,uv_out);
++    if (!fb.accepted_endpoint) fb.accepted_endpoint=nlohmann::json{{"method","slim"}};
++    auto& record=*fb.accepted_endpoint;
++    record["snap_dimensions_xy"]={snap.dims[0],snap.dims[1]};
++    record["snap_min_signed_det"]=snap.min_area;
++    record["snap_subpixel"]=256;
++    record["fine_faces"]=faces.size();
++    record["safe_lift"]=opt.safe_lift;
++    record["coverage_after_snap"]="passed";
++    if (chart) {
++      const auto n=vc::pullback::checkedSites({full.rows,full.cols});
++      (void)vc::pullback::checkedSites({snap.dims[1],snap.dims[0]});
++      if (fine_mesh.cells.size()!=uvs.size()) throw std::runtime_error("UV chart cell count mismatch");
++      chart->points.assign(n,vc::pullback::Point{-1,-1});
++      chart->size=snap.dims;chart->active=uvs.size();chart->faces=faces.size();
++      for (std::size_t i=0;i<uvs.size();++i) {
++        const auto cell=fine_mesh.cells[i];
++        auto q=[&](int k) {
++          const double span=std::max<double>(snap.hi[k]-snap.lo[k],1e-12);
++          return int(std::llround((double(uvs[i][k])-snap.lo[k])/span*(snap.dims[k]-1)*256.));
++        };
++        auto& point=chart->points.at(std::size_t(cell[0])*full.cols+cell[1]);
++        if (point.x!=-1) throw std::runtime_error("non-unique UV source index");
++        point={q(0),q(1)};
++      }
++      record["chart_format"]="VCPULL1";
++    }
++    std::cout << "QUALITY output: float and snapped coverage passed (" << faces.size() << " faces)\n";
++  }
+   // Rasterized at the source's sampling density, as vc_obj2tifxyz --tifxyz-source does.
+   vc::meshing::UvGridRasterizer rasterizer;
+   if (scale[0] > 0.f && scale[1] > 0.f) rasterizer.setSrcScale(scale);
+@@ -996,9 +1265,14 @@
+     const Eigen::RowVector2d lo = uv_out.colwise().minCoeff(), hi = uv_out.colwise().maxCoeff();
+     rasterizer.setGridBounds(cv::Vec2f(float(lo[0]), float(lo[1])), cv::Vec2f(float(hi[0]), float(hi[1])));
+   }
+-  rasterizer.setMesh(fine_mesh.positions, std::move(uvs), std::move(faces));
++  rasterizer.setMesh(std::move(fine_mesh.positions), std::move(uvs), std::move(faces));
+   rasterizer.determineGridDimensions(1.0f);
+   std::unique_ptr<QuadSurface> flat(rasterizer.createQuadSurface(1.0f));
++  if (fb.accepted_endpoint) {
++    const auto file=report_path.parent_path()/(report_path.stem().string()+"_endpoint.json");
++    std::ofstream out(file);out << fb.accepted_endpoint->dump(2) << "\n";out.close();
++    if (!out)throw std::runtime_error("cannot persist accepted endpoint diagnostics");
++  }
+   flat->meta = surface.meta;
+   return flat;
+ }
+@@ -1006,7 +1280,8 @@
+ static nlohmann::json parameters(const Options& opt)
+ {
+   return {{"iterations", opt.iters}, {"energy", opt.energy_label}, {"tolerance", opt.conv_tol},
+-          {"keep_percent", opt.keep_percent}, {"inpaint", opt.inpaint}};
++          {"keep_percent", opt.keep_percent}, {"inpaint", opt.inpaint},
++          {"optimizer", opt.grid_lbfgs ? "stable_grid_lbfgs" : "slim"}};
+ }
+ 
+ // A stored surface into a new surface object; its reports are published as the
+@@ -1048,10 +1323,36 @@
+ {
+   if (fs::exists(output)) throw std::runtime_error("output exists: " + output.string());
+   const auto surface = load_quad_from_tifxyz(input.string());
+-  const auto flat = flatten(*surface, opt, output.parent_path() / (output.filename().string() + ".obj"), input.string());
++  PendingChart pending;
++  if (opt.save_chart) {
++    const auto* p=surface->rawPointsPtr();
++    (void)vc::pullback::checkedSites({p->rows,p->cols});
++  }
++  const auto flat = flatten(*surface, opt, output.parent_path() / (output.filename().string() + ".obj"),
++                            input.string(), opt.save_chart ? &pending : nullptr);
+   if (!flat) return 3;
+   flat->meta["uuid"] = vc::objects::util::newUuid();
+-  flat->save(output);
++  if (opt.save_chart) {
++    auto view=[](const QuadSurface& s) {
++      const auto* p=s.rawPointsPtr();
++      return vc::pullback::Grid{reinterpret_cast<const float*>(p->ptr()),{p->rows,p->cols},p->step1()};
++    };
++    const auto a=view(*surface),b=view(*flat);
++    const auto sc=surface->scale();
++    const std::array<float,2> scale={sc[0],sc[1]};
++    if (b.shape.rows!=pending.size[1] || b.shape.cols!=pending.size[0] || flat->scale()!=sc)
++      throw std::runtime_error("native output differs from the requested UV chart");
++    const auto staged=output.parent_path()/(output.filename().string()+".pending-"+vc::objects::util::newUuid()+".tifxyz");
++    if (fs::exists(staged)) throw std::runtime_error("UV chart staging location exists");
++    flat->save(staged);
++    const auto file=staged/"chart.vcuv";
++    vc::pullback::writeFile(file,a,b,scale,pending.points,pending.active,pending.faces);
++    // Open both artifacts through their readers before publishing the pair.
++    const auto check=load_quad_from_tifxyz(staged);
++    const vc::pullback::Chart verified(file,a,view(*check),scale);
++    if (fs::exists(output)) throw std::runtime_error("destination appeared during flattening");
++    fs::rename(staged,output);
++  } else flat->save(output);
+   std::cout << "Wrote: " << output << "\n";
+   return 0;
+ }
+@@ -1097,8 +1398,13 @@
+               << "                [--volume-uuid <id>] [--keep=<p>] [--inpaint] [iters=50] [energy] [--tol=<x>]\n"
+               << "  energy (optional): symmetric_dirichlet (default) or conformal\n"
+               << "  --tol=<x>         relative-energy early-stop threshold (0 disables, default)\n"
++              << "  --grid-lbfgs experimental SD grid solver; --tol=0 selects 1e-12; try 240 iterations\n"
++              << "  --fallback-slim on grid solver rejection at <=100000 vertices (local tifxyz only)\n"
++              << "  --accept-budget-result allow a strictly improved, coverage-checked iterate at the iteration limit\n"
+               << "  a tifxyz surface (directory or stored) is flattened into a new surface: a tifxyz\n"
+               << "  directory at --output, or a stored surface (prints surface_uuid:);\n"
++              << "  --save-chart write a checked chart.vcuv alongside XYZ channels for direct source rendering\n"
++              << "  --safe-lift validates a continuous decimated-grid extension (local tifxyz, --keep<100)\n"
+               << "  --keep=<p> runs SLIM on ~p percent of the grid points and lifts the UVs to the\n"
+               << "  full grid, --inpaint fills interior holes first\n";
+   };
+@@ -1107,6 +1413,11 @@
+   std::string tifxyz_output;
+   float keep_percent = 100.0f;
+   bool inpaint = false;
++  bool grid_lbfgs = false;
++  bool fallback_slim = false;
++  bool accept_budget_result = false;
++  bool safe_lift = false;
++  bool save_chart = false;
+   std::vector<std::string> positional;
+   try {
+     std::vector<std::string> args(argv + 1, argv + argc);
+@@ -1122,6 +1433,16 @@
+       } else if (a.rfind("--keep=", 0) == 0) {
+         keep_percent = std::stof(a.substr(7));
+         if (!(keep_percent > 0.0f && keep_percent <= 100.0f)) throw std::invalid_argument("--keep must be in (0, 100]");
++      } else if (a == "--accept-budget-result") {
++        accept_budget_result = true;
++      } else if (a == "--fallback-slim") {
++        fallback_slim = true;
++      } else if (a == "--grid-lbfgs") {
++        grid_lbfgs = true;
++      } else if (a == "--save-chart") {
++        save_chart = true;
++      } else if (a == "--safe-lift") {
++        safe_lift = true;
+       } else if (a == "--inpaint") {
+         inpaint = true;
+       } else {
+@@ -1167,7 +1488,24 @@
+     }
+   }
+ 
+-  std::cout << "Using SLIM energy: " << energy_label
++  if (grid_lbfgs && store_output.has_value()) {
++    std::cerr << "--grid-lbfgs is opt-in for local tifxyz only\n"; return 1;
++  }
++  if (accept_budget_result && (!grid_lbfgs || store_output.has_value())) {
++    std::cerr << "--accept-budget-result requires --grid-lbfgs on a local tifxyz input\n"; return 1;
++  }
++  if (fallback_slim && (!grid_lbfgs || store_output.has_value())) {
++    std::cerr << "--fallback-slim requires --grid-lbfgs on a local tifxyz input\n"; return 1;
++  }
++  if (grid_lbfgs && conv_tol == 0.0) conv_tol=1e-12;
++  if (grid_lbfgs && (!std::isfinite(conv_tol) || conv_tol < 0.0)) {
++    std::cerr << "grid tolerance must be finite and positive\n"; return 1;
++  }
++  if (grid_lbfgs && energy != igl::MappingEnergyType::SYMMETRIC_DIRICHLET) {
++    std::cerr << "--grid-lbfgs requires symmetric_dirichlet\n"; return 1;
++  }
++  std::cout << "Using " << (grid_lbfgs ? "grid L-BFGS" : "SLIM")
++            << " energy: " << energy_label
+             << "  (max_iter=" << iters
+             << ", tol=" << conv_tol << ")\n";
+   {
+@@ -1193,7 +1531,13 @@
+   std::ios::sync_with_stdio(false);
+   std::cout.setf(std::ios::unitbuf); // line-buffered: flush on '\n'
+ 
+-  const surface_mode::Options options{iters, energy, energy_label, conv_tol, keep_percent, inpaint};
++  if (safe_lift && (store_mode || !(keep_percent>0.f && keep_percent<100.f))) {
++    std::cerr << "--safe-lift requires local tifxyz input and 0<--keep<100\n"; return 1;
++  }
++  if (save_chart && (store_mode || inpaint)) {
++    std::cerr << "--save-chart requires local tifxyz and no --inpaint\n"; return 1;
++  }
++  const surface_mode::Options options{iters, energy, energy_label, conv_tol, keep_percent, inpaint, grid_lbfgs, fallback_slim, accept_budget_result, safe_lift, save_chart};
+   try {
+     return store_mode ? surface_mode::run_store(*store_output, store_output->surfaces.front(), options)
+                       : surface_mode::run_tifxyz(input_path, tifxyz_output, options);
+diff --git a/volume-cartographer/libs/flatboi/grid_lbfgs.hpp b/volume-cartographer/libs/flatboi/grid_lbfgs.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/grid_lbfgs.hpp
+@@ -0,0 +1,433 @@
++// Opt-in locally injective symmetric-Dirichlet optimization.
++// This code moves only the UV coordinates, not the source mesh.
++// A positive local Jacobian cannot establish sheet identity or global injectivity.
++#pragma once
++#include <Eigen/Core>
++#include <Eigen/Geometry>
++#include <Eigen/Eigenvalues>
++#include <Eigen/Sparse>
++#include <Eigen/SparseCholesky>
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <functional>
++#include <limits>
++#include <numeric>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include "trace_metric.hpp"
++namespace research_sd {
++using Sparse = Eigen::SparseMatrix<double>;
++using Clock = std::chrono::steady_clock;
++struct Step { int iteration; double energy, seconds, alpha; };
++struct Result { Eigen::MatrixXd uv; std::vector<Step> history; std::string reason; };
++struct Face {
++  std::array<int,3> vertex;
++  double xx, xy, yy, weight;
++  Eigen::Matrix<double,3,2> basis() const {
++    Eigen::Matrix<double,3,2> b;
++    b << -xx,-xy-yy, xx,xy, 0,yy;
++    return b;
++  }
++};
++
++inline double det(const Eigen::Vector4d& j) { return j[0]*j[3]-j[1]*j[2]; }
++
++// For singular values s,t > 0, the energy is f(s)+f(t), f(x)=x²+x⁻².
++// In the SVD frame the two diagonal curvatures are 2+6/x⁴. The symmetric
++// off-diagonal curvature is their divided-difference average (>=2); only
++// the skew mode can be negative. Transporting this skew mode back requires
++// just the 2D polar rotation. The rank-one correction also works at s=t.
++// Large requested floors or very compressed faces use the general reference
++// eigensolver so all modes are clipped, not just the skew mode.
++inline void project_hessian(Eigen::Matrix4d& h, const Eigen::Vector4d& j,
++                            double d, double q, double relative_floor) {
++  const double a = j[0]+j[3], b = j[1]-j[2];
++  const double c = j[0]-j[3], e = j[1]+j[2];
++  const double norm2 = a*a+b*b;
++  const double inverse_min = 0.5*(std::sqrt(norm2)+std::sqrt(c*c+e*e))/d;
++  const double inverse2 = inverse_min*inverse_min;
++  const double floor = relative_floor*(2.0+6.0*inverse2*inverse2);
++  if (floor < 2.0 && norm2 > 0.0 && std::isfinite(norm2)) {
++    const double skew = 2.0-2.0*(q-d)/(d*d*d);
++    if (skew < floor) {
++      const Eigen::Vector4d w(b,-a,a,b);
++      h.noalias() += ((floor-skew)/(2.0*norm2))*w*w.transpose();
++    }
++    return;
++  }
++  if (!h.allFinite()) throw std::runtime_error("Nonfinite local Hessian");
++  Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> eigen(h);
++  if (eigen.info()!=Eigen::Success) throw std::runtime_error("Local eigensolve failed");
++  const double clip = relative_floor*std::max(eigen.eigenvalues()[3],1.0);
++  Eigen::Vector4d values=eigen.eigenvalues().cwiseMax(clip);
++  h.noalias()=eigen.eigenvectors()*values.asDiagonal()*eigen.eigenvectors().transpose();
++}
++
++struct Model {
++  int n;
++  std::vector<Face> faces;
++  double total_area=0.;
++  Model(const Eigen::MatrixXd& v,const Eigen::MatrixXi& f,bool=false): n(0) {
++    if(v.cols()!=3 || f.cols()!=3 || v.rows()<3 || f.rows()<1 || !v.allFinite())
++      throw std::runtime_error("Invalid source mesh");
++    if(v.rows()>std::numeric_limits<int>::max()/2 || f.rows()>std::numeric_limits<int>::max()/3)
++      throw std::runtime_error("Mesh too large for 32-bit factorization");
++    n=static_cast<int>(v.rows());
++    if(f.minCoeff()<0 || f.maxCoeff()>=n) throw std::runtime_error("Invalid face index");
++    faces.resize(f.rows()); double total=0;
++    for(int i=0;i<f.rows();++i) {
++      Face& a=faces[i]; for(int j=0;j<3;++j) a.vertex[j]=f(i,j);
++      Eigen::Vector3d e1=(v.row(f(i,1))-v.row(f(i,0))).transpose();
++      Eigen::Vector3d e2=(v.row(f(i,2))-v.row(f(i,0))).transpose();
++      const double length=e1.norm(), area=e1.cross(e2).norm();
++      if(!(length>0) || !(area>0)) throw std::runtime_error("Degenerate source face");
++      const double x=e1.dot(e2)/length, y=area/length;
++      a.xx=1/length; a.xy=-x/(length*y); a.yy=1/y;
++      a.weight=area; total+=area;
++      if(!std::isfinite(a.xx)||!std::isfinite(a.xy)||!std::isfinite(a.yy))
++        throw std::runtime_error("Nonfinite source basis");
++    }
++    if(!(total>0) || !std::isfinite(total)) throw std::runtime_error("Invalid source area");
++    for(auto& a:faces) a.weight/=total;
++    total_area=total*0.5;
++  }
++  Eigen::Vector4d jacobian(const Face& a,const Eigen::MatrixXd& uv) const {
++    const auto i=a.vertex[0], j=a.vertex[1], k=a.vertex[2];
++    const double dx=uv(j,0)-uv(i,0), dy=uv(j,1)-uv(i,1);
++    return Eigen::Vector4d(dx*a.xx,dx*a.xy+(uv(k,0)-uv(i,0))*a.yy,
++                           dy*a.xx,dy*a.xy+(uv(k,1)-uv(i,1))*a.yy);
++  }
++  static double det(const Eigen::Vector4d& j){return research_sd::det(j);}
++  double energy(const Eigen::MatrixXd& uv) const {
++    double value=0;
++    for(const auto& a:faces){ auto j=jacobian(a,uv); double d=det(j);
++      if(!(d>0) || !j.allFinite())return std::numeric_limits<double>::infinity();
++      value+=a.weight*j.squaredNorm()*(1+1/(d*d)); }
++    return value;
++  }
++  // One sweep computes energy, gradient and (if previous is supplied) the
++  // continuous orientation test for the proposed step. For the two old edge
++  // vectors U,V and two new edge vectors X,Y, the UV area between endpoints
++  // has Bernstein coefficients a = U×V, b=(U×Y+X×V)/2, c=X×Y. The quadratic
++  // a(1-t)^2+2bt(1-t)+ct^2 exceeds eps throughout iff a,c>eps and either
++  // b>=eps or (eps-b)^2 < (a-eps)(c-eps). No root solve is needed in the
++  // common successful case. Double-area scale of a real source face is >0.
++  double fused(const Eigen::MatrixXd& uv, Eigen::VectorXd& grad,
++               const Eigen::MatrixXd* previous=nullptr, double* worst=nullptr) const {
++    grad.setZero(2*n);
++    double* g=grad.data();
++    const auto* x=uv.data(); const auto* y=x+n;
++    const auto* old=previous ? previous->data() : nullptr;
++    double sum=0, partial=0, peak=0;
++    int remaining=512;
++    for(const auto& f:faces) {
++      const int i=f.vertex[0],j=f.vertex[1],k=f.vertex[2];
++      const double x1=x[j]-x[i],y1=y[j]-y[i],x2=x[k]-x[i],y2=y[k]-y[i];
++      if(old) {
++        const double u1=old[j]-old[i], v1=old[n+j]-old[n+i];
++        const double u2=old[k]-old[i], v2=old[n+k]-old[n+i];
++        const double a=u1*v2-u2*v1,c=x1*y2-x2*y1;
++        const double b=.5*(u1*y2+x1*v2-u2*y1-x2*v1);
++        const double eps=(64*std::numeric_limits<double>::epsilon())*
++          (std::abs(a)+std::abs(c)+std::abs(b)+std::abs(u1*v2)+std::abs(x1*y2));
++        if(!(a>eps && c>eps && (b>=eps || (eps-b)*(eps-b)<(a-eps)*(c-eps))))
++          return std::numeric_limits<double>::infinity();
++      }
++      const double x0=x1*f.xx, z0=x1*f.xy+x2*f.yy, y0=y1*f.xx, t0=y1*f.xy+y2*f.yy;
++      const double q=x0*x0+y0*y0+z0*z0+t0*t0, d=x0*t0-z0*y0;
++      if(!(d>0))return std::numeric_limits<double>::infinity();
++      const double inv=1./d, inv2=inv*inv;
++      const double face=q*(1.+inv2);
++      partial+=f.weight*face;if(worst)peak=std::max(peak,face);
++      if(--remaining==0){sum+=partial;partial=0;remaining=512;}
++      const double a=2*f.weight*(1.+inv2), b=-2*f.weight*q*inv*inv2;
++      const double dx=a*x0+b*t0, dz=a*z0-b*y0, dy=a*y0-b*z0, dt=a*t0+b*x0;
++      const double gx1=f.xx*dx+f.xy*dz, gy1=f.xx*dy+f.xy*dt, gx2=f.yy*dz,gy2=f.yy*dt;
++      g[2*i]-=gx1+gx2;g[2*i+1]-=gy1+gy2;
++      g[2*j]+=gx1;g[2*j+1]+=gy1;
++      g[2*k]+=gx2;g[2*k+1]+=gy2;
++    }
++    if(worst)*worst=peak;
++    return sum+partial;
++  }
++  // For free-boundary meshes with poor global scale or shear, find the best
++  // *common* orientation-preserving affine correction. Let C=MᵀM. With
++  // A=sum w JJᵀ and B=sum w (JJᵀ)⁻¹, the objective is tr(CA)+tr(C⁻¹B).
++  // The positive minimizer satisfies CAC=B. Use the closed 2x2 SPD square
++  // root formula twice, avoiding eigenvector conventions at equal scales.
++  // Return false on any numerical doubt. This is not an untangler.
++  bool affine_step(const Eigen::MatrixXd& uv, double current, Eigen::MatrixXd& trial) const {
++    if (!(current>4.1)) return false;
++    Eigen::Matrix2d A=Eigen::Matrix2d::Zero(), B=Eigen::Matrix2d::Zero();
++    for(const auto& face:faces) {
++      const auto j=jacobian(face,uv);
++      const double d=det(j);
++      if(!(d>0.0)) return false;
++      const double x=j[0]*j[0]+j[1]*j[1], y=j[2]*j[2]+j[3]*j[3];
++      const double z=j[0]*j[2]+j[1]*j[3],w=face.weight,v=w/(d*d);
++      A(0,0)+=w*x;A(0,1)+=w*z;A(1,1)+=w*y;
++      B(0,0)+=v*y;B(0,1)-=v*z;B(1,1)+=v*x;
++    }
++    A(1,0)=A(0,1); B(1,0)=B(0,1);
++    const double da=A.determinant(),db=B.determinant();
++    if(!(da>0 && db>0) || !std::isfinite(da*db)) return false;
++    const double rho=std::sqrt(da*db);
++    Eigen::Matrix2d C=(B+rho*A.inverse())/std::sqrt((A*B).trace()+2*rho);
++    const double dc=C.determinant();
++    if(!(dc>0 && C.trace()>0)) return false;
++    const double sc=std::sqrt(dc);
++    Eigen::Matrix2d M=(C+sc*Eigen::Matrix2d::Identity())/std::sqrt(C.trace()+2*sc);
++    if(!M.allFinite() || !(M.determinant()>0)) return false;
++    trial=uv*M.transpose();
++    const double predicted=(A*C).trace()+(B*C.inverse()).trace();
++    return std::isfinite(predicted) && current-predicted>0.25*(current-4.0);
++  }
++
++  double safe_step(const Eigen::MatrixXd& uv,const Eigen::MatrixXd& direction) const {
++    double first=std::numeric_limits<double>::infinity();
++    for(const auto& f:faces){auto j=jacobian(f,uv),z=jacobian(f,direction);
++      double a=det(z),b=j[0]*z[3]+j[3]*z[0]-j[1]*z[2]-j[2]*z[1],c=det(j);
++      auto accept=[&](double r){if(r>0 && r<first)first=r;};
++      if(std::abs(a)<=1e-14*std::max(std::abs(b),1e-30)){if(b<0)accept(-c/b);}
++      else {double disc=b*b-4*a*c;if(disc>=0){double q=-0.5*(b+std::copysign(std::sqrt(disc),b));accept(q/a);if(q!=0)accept(c/q);}}
++    }
++    return std::min(1.0,0.95*first);
++  }
++  bool positive_segment(const Eigen::MatrixXd& uv,const Eigen::MatrixXd& direction,double alpha) const {
++    for(const auto& f:faces){auto j=jacobian(f,uv),z=jacobian(f,direction);
++      double a=det(z),b=j[0]*z[3]+j[3]*z[0]-j[1]*z[2]-j[2]*z[1],c=det(j);
++      double minimum=std::min(c,c+alpha*(b+alpha*a));
++      if(a>0){double t=-b/(2*a);if(t>0 && t<alpha)minimum=std::min(minimum,c+t*(b+t*a));}
++      double margin=64*std::numeric_limits<double>::epsilon()*(std::abs(c)+std::abs(alpha*b)+std::abs(alpha*alpha*a));
++      if(!std::isfinite(minimum) || !(minimum>margin))return false;
++    }
++    return true;
++  }
++};
++
++struct Secant {
++  Eigen::VectorXd s,y;
++  double inverse,alpha;
++};
++
++#include "patch.hpp"
++// Apply a few restricted nonlinear Newton updates before the global solver.
++// Geometric preconditioning handles the bulk of a grid cheaply; the worst
++// starting faces can otherwise limit every vertex to a tiny common step.
++inline int smooth(Patch& patch,const Model& m,Eigen::MatrixXd& u,int max_steps,double floor) {
++  if(!patch.size() || !max_steps)return 0;
++  Eigen::VectorXd g;
++  std::vector<Eigen::Vector4d> old(patch.touch.size());
++  auto energy=[&](bool derivatives){
++    double value=0.;
++    if(derivatives)g.setZero(2*patch.size());
++    for(std::size_t k=0;k<patch.touch.size();++k){
++      const auto& f=m.faces[patch.touch[k]];
++      const auto j=m.jacobian(f,u);
++      const double d=det(j),q=j.squaredNorm();
++      if(!(d>0.)||!std::isfinite(q))return std::numeric_limits<double>::infinity();
++      value+=f.weight*q*(1.+1./(d*d));
++      if(derivatives){
++        old[k]=j;
++        const Eigen::Vector4d c(j[3],-j[2],-j[1],j[0]);
++        const Eigen::Vector4d gj=f.weight*(2*(1+1/(d*d))*j-2*q/(d*d*d)*c);
++        const auto b=f.basis();
++        for(int p=0;p<3;++p){
++          const int i=2*patch.local[f.vertex[p]];if(i<0)continue;
++          g[i]+=b.row(p).dot(gj.head<2>());g[i+1]+=b.row(p).dot(gj.tail<2>());
++        }
++      }else{
++        const auto& pre=old[k];
++        const double a=det(pre),b=.5*(pre[0]*j[3]+pre[3]*j[0]-pre[1]*j[2]-pre[2]*j[1]);
++        const double eps=64*std::numeric_limits<double>::epsilon()*(a+d+std::abs(b));
++        if(!(a>eps && d>eps && (b>=eps || (eps-b)*(eps-b)<(a-eps)*(d-eps))))
++          return std::numeric_limits<double>::infinity();
++      }
++    }
++    return value;
++  };
++  Eigen::MatrixXd save(patch.size(),2);
++  int it=0;
++  for(;it<max_steps;++it) {
++    const auto start=energy(true);patch.assemble(m,u,floor,false);patch.factorize();
++    const auto p=patch.solve(-g);const double gd=g.dot(p);
++    if(!(gd < -1.e-12*start))break;
++    for(int i=0;i<patch.size();++i)save.row(i)=u.row(patch.global[i]);
++    bool accepted=false;
++    for(double a=1;a>=1e-10;a*=.5){
++      for(int i=0;i<patch.size();++i)
++        u.row(patch.global[i])=save.row(i)+a*p.segment<2>(2*i).transpose();
++      if(energy(false)<=start+1e-4*a*gd){accepted=true;break;}
++    }
++    if(!accepted){for(int i=0;i<patch.size();++i)u.row(patch.global[i])=save.row(i);break;}
++  }
++  return it;
++}
++#include "active.hpp"
++struct GridOptions {
++  int adapt_every=12,adapt_cap=40000;
++  double strength_limit=2.,pressure_limit=14.,min_step=.25;
++  int trace_step=8, trace_max=80000;
++  double trace_weight=1.,trace_filter=.65,elasticity=.8,regularization=1.e-6;
++  bool split=true;
++  double patch_threshold=6., scale=1., minimum_alpha=1e-12, severe_threshold=30.;
++  int patch_rings=2, refresh=1, memory=5, presteps=12;
++  bool affine=true;
++};
++struct GridStats {
++  int resets=0,rescues=0,stop_checks=0,stop_deferred=0;
++  int trace_nodes=0,trace_parts=0,trace_extra=0;
++  double trace_setup=0.;
++  int steps=0,affine=0,backtracks=0,cycles=0,refreshes=0,local_vertices=0,local_steps=0;
++  double setup=0,prep=0,quasi=0,patch=0,metric=0,line=0;
++};
++inline Result solve_grid(const Eigen::MatrixXd& v,const Eigen::MatrixXi& f,
++                         const Eigen::MatrixXd& initial,int iterations,double tolerance,
++                         double eigen_floor,const std::function<void(const Step&)>& on_step,
++                         const GridOptions& opt,GridStats& stats) {
++  if(initial.rows()!=v.rows() || initial.cols()!=2 || !initial.allFinite() || iterations<0 ||
++     !std::isfinite(eigen_floor) || eigen_floor<=0 || !std::isfinite(tolerance) || tolerance<0 ||
++     opt.adapt_every<0||opt.adapt_cap<3||opt.adapt_cap>200000||
++     !(opt.strength_limit>0.)||!(opt.pressure_limit>=0.)||!(opt.min_step>0.&&opt.min_step<=1.)||
++     !std::isfinite(opt.strength_limit+opt.pressure_limit)||opt.patch_rings>64||opt.memory>64||
++     opt.memory<0 || opt.patch_rings<0 || opt.refresh<1 || opt.presteps<0 ||
++     !std::isfinite(opt.scale) || opt.scale<=0 || !(opt.minimum_alpha>0&&opt.minimum_alpha<=1) ||
++     !(opt.patch_threshold>4) || !(opt.severe_threshold>4))
++    throw std::runtime_error("Invalid optimizer settings");
++  stats=GridStats{};
++  auto begin=Clock::now();
++  auto seconds=[&](){return std::chrono::duration<double>(Clock::now()-begin).count();};
++  Model model(v,f,false); Result result;
++  TraceMetric metric;
++  if(!metric.prepare(initial,f))throw std::runtime_error("Starting geometry is not a suitable lattice");
++  if(iterations>0 && opt.trace_step) {
++    const double t0=seconds();
++    metric.setup_trace(f,opt.trace_step,opt.trace_max,opt.trace_weight,opt.trace_filter,
++                       opt.elasticity,opt.regularization,opt.split);
++    stats.trace_nodes=metric.nc;stats.trace_parts=metric.parts;stats.trace_extra=metric.extra;
++    stats.trace_setup=seconds()-t0;
++  }
++  result.uv=initial;
++  const Eigen::RowVector2d center=initial.colwise().mean();
++  result.uv.rowwise()-=center;
++  Eigen::VectorXd g,next_g;
++  double peak=0,value=model.fused(result.uv,g,nullptr,&peak);
++  if(!std::isfinite(value) || !g.allFinite()) throw std::runtime_error("Invalid starting map");
++  auto record=[&](int i,double energy,double alpha) {
++    result.history.push_back({i,energy,seconds(),alpha});
++    if(on_step)on_step(result.history.back());
++  };
++  record(0,value,0.0);result.reason="iteration limit";
++  stats.setup=seconds();
++  Eigen::MatrixXd trial;int it=0;
++  if(iterations>0 && opt.affine && model.affine_step(result.uv,value,trial)) {
++    double next_peak=0;
++    const double next=model.fused(trial,next_g,&result.uv,&next_peak);
++    if(next<value && next_g.allFinite()) {
++      result.uv.swap(trial);g.swap(next_g);value=next;peak=next_peak;
++      record(++it,next,1.0);++stats.affine;
++    }
++  }
++  Patch patch;
++  if(peak>opt.severe_threshold && it<iterations) {
++    patch.select_stiff(model,result.uv,opt.patch_threshold,opt.patch_rings);
++    stats.local_vertices=patch.size();
++    if(patch.size() && opt.presteps>0){
++      stats.local_steps=smooth(patch,model,result.uv,std::min(opt.presteps,iterations-it),eigen_floor);
++      if(stats.local_steps){
++        const double next=model.fused(result.uv,g);
++        if(!(next<=value+1e-13)||!g.allFinite())throw std::runtime_error("Unreliable patch warm start");
++        value=next;record(++it,value,1.);
++      }
++    }
++  }
++  stats.prep=seconds()-stats.setup;
++  int since_reset=0;
++  std::vector<Secant> memory;
++  const double scale=model.total_area*opt.scale/6.;
++  for(;it<iterations;++it){
++    const double start=seconds();
++    if(opt.adapt_every>0 && stats.cycles%opt.adapt_every==0) {
++      update_patch(patch,model,result.uv,initial,g,opt.patch_threshold,opt.patch_rings,
++                   opt.strength_limit,opt.pressure_limit,opt.adapt_cap);
++      stats.local_vertices=patch.size();++stats.resets;since_reset=0;
++    }
++    Eigen::VectorXd rhs=-g;
++    for(auto r=memory.rbegin();r!=memory.rend();++r){
++      r->alpha=r->inverse*r->s.dot(rhs);rhs.noalias()-=r->alpha*r->y;
++    }
++    const double rtime=seconds();stats.quasi+=rtime-start;
++    if(patch.size() && since_reset%opt.refresh==0){
++      patch.assemble(model,result.uv,eigen_floor,true);patch.factorize();++stats.refreshes;
++    }
++    const double ptime=seconds();stats.patch+=ptime-rtime;
++    auto p=patch.apply(metric,rhs,scale);++stats.cycles;++since_reset;
++    const double mtime=seconds();stats.metric+=mtime-ptime;
++    for(const auto& m:memory)p.noalias()+=(m.alpha-m.inverse*m.y.dot(p))*m.s;
++    double gd=g.dot(p);
++    if(!std::isfinite(gd)||!p.allFinite())throw std::runtime_error("Invalid search direction");
++    if(!(gd<0.)){result.reason="non-descent direction";break;}
++    Eigen::Map<const Eigen::Matrix<double,Eigen::Dynamic,2,Eigen::RowMajor>> mapped(p.data(),model.n,2);
++    const double ltime=seconds();stats.quasi+=ltime-mtime;
++    double alpha=1.,next=0;bool accepted=false,restarted=false;
++    while(alpha>=opt.minimum_alpha) {
++      trial=result.uv+alpha*mapped;
++      next=model.fused(trial,next_g,&result.uv);
++      if(std::isfinite(next) && next<=value+1e-4*alpha*gd && next_g.allFinite()){
++        accepted=true;break;
++      }
++      ++stats.backtracks;
++      // A nearly singular secant pair can collapse the global line search.
++      // Discard its history once on a failed orientation or a rejected
++      // already-small step. Re-test the unaccelerated harmonic descent.
++      if(!restarted&&!memory.empty()&&(!std::isfinite(next)||alpha<=opt.min_step)){
++        auto d=patch.apply(metric,-g,scale);
++        const double q=g.dot(d);
++        if(!std::isfinite(q)||!(q<0.)||!d.allFinite())
++          throw std::runtime_error("Bad rescue direction");
++        // mapped aliases p's storage; never change the latter's allocation.
++        std::copy(d.data(),d.data()+d.size(),p.data());
++        gd=q;alpha=1.;restarted=true;memory.clear();++stats.rescues;continue;
++      }
++      if(!std::isfinite(next) && alpha==1.)alpha=std::min(.95,model.safe_step(result.uv,mapped));
++      else alpha*=.5;
++    }
++    const double etime=seconds();stats.line+=etime-ltime;
++    if(!accepted){result.reason="line-search floor";break;}
++    result.uv.swap(trial);record(it+1,next,alpha);++stats.steps;
++    const double reduction=(value-next)/std::max(std::abs(value),1.0);
++    if(reduction>=0 && reduction<tolerance){
++      ++stats.stop_checks;
++      // A tiny accepted alpha must not masquerade as convergence while
++      // the predicted full-step decrease is still large.
++      if(-gd/std::max(1.,std::abs(value))<=8.*tolerance){
++        result.reason="relative-energy tolerance";break;
++      }
++      ++stats.stop_deferred;
++    }
++    if(opt.memory>0) {
++      Eigen::VectorXd y=next_g-g;
++      const double sy=alpha*p.dot(y);
++      if(std::isfinite(sy) && sy>1e-10*alpha*p.norm()*y.norm()) {
++        if(memory.size()>=static_cast<std::size_t>(opt.memory))memory.erase(memory.begin());
++        p*=alpha;memory.push_back({std::move(p),std::move(y),1.0/sy,0.0});
++      }
++    }
++    value=next;g.swap(next_g);stats.quasi+=seconds()-etime;
++  }
++  result.uv.rowwise()+=center;
++  return result;
++}
++
++inline Result solve(const Eigen::MatrixXd& v,const Eigen::MatrixXi& f,const Eigen::MatrixXd& initial,
++                    int iterations=60,double tolerance=1e-10,double eigen_floor=1e-6,
++                    const std::function<void(const Step&)>& on_step={}) {
++  GridStats stats;
++  return solve_grid(v,f,initial,iterations,tolerance,eigen_floor,on_step,GridOptions{},stats);
++}
++} // namespace research_sd
+diff --git a/volume-cartographer/libs/flatboi/grouped_edges.hpp b/volume-cartographer/libs/flatboi/grouped_edges.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/grouped_edges.hpp
+@@ -0,0 +1,58 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++#include <limits>
++#include <stdexcept>
++namespace grouped_edges {
++// Canonical undirected edge order, retaining a direction bit to detect
++// reversed/duplicate incidences. Count by the lesser endpoint, then sort
++// only the small adjacency lists. At grid degree <=6, O(F + V).
++// Representation: one 32-bit destination per directed edge, one 32-bit
++// offset per vertex, instead of 64-bit keys and a comparison sort over 3F.
++class Rows {
++  using Key=std::uint32_t;
++  std::vector<Key> starts_,labels_;
++  int n_;
++public:
++  explicit Rows(int n) : starts_(std::size_t(n)+1),n_(n) {}
++  void count(int i,int j){++starts_[std::min(i,j)];}
++  template<class F>void finish(const F& faces){
++    Key total=0;
++    for(Key& item:starts_){total+=item;item=total;}
++    labels_.resize(total);
++    for(int t=0;t<int(faces.rows());++t){
++      int a=faces(t,2);
++      for(int k=0;k<3;++k){
++        const int b=faces(t,k);
++        const Key value=(Key(std::max(a,b))<<1)|Key(a>b);
++        labels_[--starts_[std::min(a,b)]]=value;
++        a=b;
++      }
++    }
++  }
++  template<class Visit>bool visit(Visit emit){
++    for(int i=0;i<n_;++i) {
++      const Key a=starts_[i],limit=starts_[i+1];
++      if(limit-a<2){}
++      else if(limit-a<=16){
++        for(Key u=a+1;u<limit;++u){
++          const auto v=labels_[u];
++          Key j=u;
++          while(j>a&&v<labels_[j-1]){labels_[j]=labels_[j-1];--j;}
++          labels_[j]=v;
++        }
++      }else std::sort(labels_.begin()+a,labels_.begin()+limit);
++      for(Key p=a;p<limit;){
++        const Key v=labels_[p];
++        Key q=p+1;
++        while(q<limit&&(labels_[q]>>1)==(v>>1))++q;
++        const int j=int(v>>1);
++        if(!emit(i,j,bool(v&1),int(q-p),q-p==2&&labels_[p]!=labels_[p+1]))return false;
++        p=q;
++      }
++    }
++    return true;
++  }
++};
++}
+diff --git a/volume-cartographer/libs/flatboi/lipschitz.hpp b/volume-cartographer/libs/flatboi/lipschitz.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/lipschitz.hpp
+@@ -0,0 +1,51 @@
++// Initialize a locally adjusted, globally coherent chart before contact solve.
++// For each coordinate of d_i = raw_i - ref_i on the complete enclosing
++// lattice (including unobserved sites ONLY in this computation), take
++//
++//   lo(x) = min_i d_i + slope * ||x-x_i||_1,
++//   hi(x) = max_i d_i - slope * ||x-x_i||_1.
++//
++// Both are slope-Lipschitz by the triangle inequality, so their midpoint is
++// too. For slope < 1/2 the resulting displacement is a strict contraction
++// in R^2, also under piecewise-affine interpolation on grid triangles; hence
++// identity + displacement is injective. This is an initializer only. Assess
++// true energy on original faces and verify the final result independently.
++inline std::vector<unsigned char> coherent(const Eigen::MatrixXd& ref,
++                           const Eigen::MatrixXi& f,const Eigen::MatrixXd& raw,
++                           Eigen::MatrixXd& u,double slope) {
++  if(!(slope>0&&slope<.5))throw std::invalid_argument("Lipschitz slope out of range");
++  GridMetric lattice;
++  if(!lattice.prepare(ref,f))throw std::runtime_error("Unsupported starting lattice");
++  auto& level=lattice.levels.front();
++  const int w=level.nx, h=level.ny;
++  const auto span=(ref.colwise().maxCoeff()-ref.colwise().minCoeff()).eval();
++  const double dx=span[0]/(w-1),dy=span[1]/(h-1),unit=std::min(dx,dy);
++  auto& lo=level.x;auto& hi=level.b;
++  const double inf=std::numeric_limits<double>::infinity();
++  std::fill(lo.begin(),lo.end(),GridMetric::Pair{inf,inf});
++  std::fill(hi.begin(),hi.end(),GridMetric::Pair{-inf,-inf});
++  for(int i=0;i<ref.rows();++i) {
++    const auto p=lattice.index[i];
++    lo[p]=hi[p]=GridMetric::Pair{raw(i,0)-ref(i,0),raw(i,1)-ref(i,1)};
++  }
++  auto relax=[&](int dst,int src,double d){
++    lo[dst].x=std::min(lo[dst].x,lo[src].x+d);lo[dst].y=std::min(lo[dst].y,lo[src].y+d);
++    hi[dst].x=std::max(hi[dst].x,hi[src].x-d);hi[dst].y=std::max(hi[dst].y,hi[src].y-d);
++  };
++  for(int j=0;j<h;++j) {
++    for(int i=1;i<w;++i)relax(j*w+i,j*w+i-1,slope*dx);
++    for(int i=w-2;i>=0;--i)relax(j*w+i,j*w+i+1,slope*dx);
++  }
++  for(int j=1;j<h;++j)for(int i=0;i<w;++i)relax(j*w+i,(j-1)*w+i,slope*dy);
++  for(int j=h-2;j>=0;--j)for(int i=0;i<w;++i)relax(j*w+i,(j+1)*w+i,slope*dy);
++  std::vector<unsigned char> mask(ref.rows());u=raw;
++  for(int i=0;i<ref.rows();++i) {
++    auto p=lattice.index[i];
++    const auto d=(lo[p]+hi[p])*.5;
++    const double x=ref(i,0)+d.x,y=ref(i,1)+d.y;
++    if(std::abs(x-raw(i,0))+std::abs(y-raw(i,1))>unit*1e-11){
++      mask[i]=1;u(i,0)=x;u(i,1)=y;
++    }
++  }
++  return mask;
++}
+diff --git a/volume-cartographer/libs/flatboi/local_recovery.hpp b/volume-cartographer/libs/flatboi/local_recovery.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/local_recovery.hpp
+@@ -0,0 +1,290 @@
++#pragma once
++#include "grid_lbfgs.hpp"
++#include "coverage_plan.hpp"
++#include <set>
++#include <tuple>
++#include <utility>
++
++namespace research_sd { namespace recovery {
++// Opt-in chart repair for positive local Jacobians but colliding contours.
++// Initialize the moved vertices with a Lipschitz envelope. Hold the exterior
++// fixed and optimize exact source-face energy with compact-support barriers.
++// A trial that would create a new crossing instead adds feasible supporting
++// planes from the *current* validated iterate, inactive at that iterate.
++// Contained components are independently checked at return. The transition
++// from the failed input to the initializer is not a certified isotopy.
++#include "lipschitz.hpp"
++using Edge=std::array<int,2>;
++struct Rule {int i,j; Eigen::Vector2d axis; double gap;};
++struct Report {
++  bool accepted=false;
++  int solve_retries=0;double max_damping=0.;
++  std::string reason;
++  int polish_steps=0,polish_passes=0;
++  bool polished=false;
++  double provisional=0.;
++  int coherent_total=0,coherent_kept=0,closure_passes=0;
++  int first_crossings=-1,new_constraints=0,passes=0,local_steps=0,max_patch=0;
++  double start=0, raw=0, final=0, min_gap=0, max_motion=0, seconds=0;
++};
++struct Options {
++  int rings=2, steps=360, max_patch=75000;
++  int polish_steps=80,polish_rings=6,polish_passes=2;
++  double polish_threshold=.05;
++  double fraction=.08, penalty=10., floor=1e-6, tether=1e-5, slope=.45;bool seed=false,localized=true; double clearance=0;
++  // Bounds are in normalized absolute energy and fraction of initial
++  // improvement, respectively. Require both and an independently checked map.
++  double max_increase=1e-3, max_lost_gain=0.20;
++};
++
++inline std::vector<Edge> boundary(const Eigen::MatrixXi& f) {
++  std::vector<std::uint64_t> keys;
++  keys.reserve(f.rows()*3);
++  for(int t=0;t<f.rows();++t)for(int k=0;k<3;++k){
++    const auto i=f(t,k),j=f(t,(k+1)%3);
++    keys.push_back((std::uint64_t(std::min(i,j))<<32)|std::uint64_t(std::max(i,j)));
++  }
++  std::sort(keys.begin(),keys.end());
++  std::vector<Edge> out;
++  for(std::size_t p=0;p<keys.size();) {
++    auto key=keys[p];auto q=p+1;
++    while(q<keys.size() && keys[q]==key)++q;
++    if(q-p==1)out.push_back({int(key>>32),int(key&0xffffffffu)});
++    if(q-p>2)throw std::runtime_error("Invalid edge incidence");
++    p=q;
++  }
++  return out;
++}
++inline std::vector<Edge> intersections(const std::vector<Edge>& edges,const Eigen::MatrixXd& u,double pad=0.) {
++  struct Box {double left,right,low,high;int id;};
++  std::vector<Box> boxes;boxes.reserve(edges.size());
++  for(int i=0;i<int(edges.size());++i) {
++    const auto& e=edges[i];
++    boxes.push_back({std::min(u(e[0],0),u(e[1],0)),std::max(u(e[0],0),u(e[1],0)),
++                     std::min(u(e[0],1),u(e[1],1)),std::max(u(e[0],1),u(e[1],1)),i});
++  }
++  std::sort(boxes.begin(),boxes.end(),[](const Box& a,const Box& b){
++    return std::tie(a.left,a.id)<std::tie(b.left,b.id);
++  });
++  auto orient=[&](int i,int j,int k){
++    auto x=[&](int a)->long double{return u(a,0);};
++    auto y=[&](int a)->long double{return u(a,1);};
++    return (x(j)-x(i))*(y(k)-y(i))-(y(j)-y(i))*(x(k)-x(i));
++  };
++  auto split=[&](const Edge& a,const Edge& b){
++    auto r=orient(a[0],a[1],b[0]),s=orient(a[0],a[1],b[1]);
++    return (r>=0 && s<=0)||(r<=0 && s>=0);
++  };
++  std::vector<Edge> out;
++  for(std::size_t p=0;p<boxes.size();++p) {
++    const auto& a=boxes[p];
++    for(std::size_t q=p+1;q<boxes.size() && boxes[q].left<=a.right+pad;++q) {
++      const auto& b=boxes[q];
++      if(a.low>b.high+pad || b.low>a.high+pad)continue;
++      const auto& r=edges[a.id];const auto& s=edges[b.id];
++      if(r[0]==s[0]||r[0]==s[1]||r[1]==s[0]||r[1]==s[1])continue;
++      auto near=[&](int i,const Edge& e) {
++        if(pad<=0)return false;
++        const Eigen::Vector2d d=(u.row(e[1])-u.row(e[0])).transpose();
++        const Eigen::Vector2d v=(u.row(i)-u.row(e[0])).transpose();
++        const auto t=std::clamp(v.dot(d)/d.squaredNorm(),0.,1.);
++        return (v-t*d).squaredNorm()<=pad*pad;
++      };
++      if((split(r,s)&&split(s,r))||near(r[0],s)||near(r[1],s)||near(s[0],r)||near(s[1],r)){
++        out.push_back({std::min(a.id,b.id),std::max(a.id,b.id)});
++        if(out.size()>100000)throw std::runtime_error("Too many boundary contacts");
++      }
++    }
++  }
++  return out;
++}
++
++#include "subset.hpp"
++inline void separate(const Eigen::MatrixXd& ref,const Edge& a,const Edge& b,
++                     std::vector<Rule>& rules,double fraction,double clearance) {
++  double best=0;Eigen::Vector2d n=Eigen::Vector2d::Zero();
++  auto check=[&](Eigen::Vector2d d){
++    if(!(d.norm()>0))return;
++    d.normalize();double gap=std::numeric_limits<double>::infinity();
++    for(int i:a)for(int j:b)gap=std::min(gap,d.dot((ref.row(j)-ref.row(i)).transpose()));
++    if(gap>best){best=gap;n=d;}
++  };
++  const auto delta=[&](int i,int j)->Eigen::Vector2d{return (ref.row(j)-ref.row(i)).transpose();};
++  for(int i:a)for(int j:b)check(delta(i,j));
++  for(auto e:{a,b}){
++    const auto t=delta(e[0],e[1]);check({t.y(),-t.x()});check({-t.y(),t.x()});
++  }
++  if(!(best>clearance))throw std::runtime_error("Reference contours not separable");
++  const double gap=std::min(.8*(best-clearance),fraction*std::min(delta(a[0],a[1]).norm(),delta(b[0],b[1]).norm()));
++  for(int i:a)for(int j:b)rules.push_back({i,j,n,gap});
++}
++
++struct Local {
++  const Model& model;
++  std::vector<Rule>& rules;
++  Patch patch;
++  const Options& opt;
++  double penalty;
++  std::vector<Eigen::Vector4d> before;
++  Eigen::VectorXd grad;
++  Local(const Model& m,std::vector<Rule>& r,const Options& o,double weight,std::vector<unsigned char> mask):model(m),rules(r),
++      opt(o),penalty(weight/m.total_area) {
++    patch.prepare(model,std::move(mask),o.rings,o.max_patch);
++    if(!patch.size())throw std::runtime_error("Contact patch exceeds budget");
++    before.resize(patch.touch.size());
++  }
++  // Only incident triangles can change. The whole affine segment must keep
++  // a strictly positive determinant, even if both endpoints are positive.
++  double objective(const Eigen::MatrixXd& u,const Eigen::MatrixXd& raw,bool derivatives) {
++    if(derivatives) {
++      grad.setZero(2*patch.size());
++      patch.assemble(model,u,opt.floor,false,opt.tether);
++    }
++    double result=0.;
++    for(std::size_t k=0;k<patch.touch.size();++k) {
++      const auto& face=model.faces[patch.touch[k]];
++      const auto j=model.jacobian(face,u);
++      const auto d=det(j),q=j.squaredNorm();
++      if(!(d>0) || !std::isfinite(q))return std::numeric_limits<double>::infinity();
++      if(derivatives) {
++        before[k]=j;
++        const Eigen::Vector4d c(j[3],-j[2],-j[1],j[0]);
++        Eigen::Vector4d g=face.weight*(2*(1+1/(d*d))*j-2*q/(d*d*d)*c);
++        auto b=face.basis();
++        for(int s=0;s<3;++s){
++          const int i=2*patch.local[face.vertex[s]];if(i<0)continue;
++          grad[i]+=b.row(s).dot(g.head<2>());grad[i+1]+=b.row(s).dot(g.tail<2>());
++        }
++      } else {
++        const auto& j0=before[k];const Eigen::Vector4d z=j-j0;
++        const double a=det(z),c=det(j0),b=j0[0]*z[3]+j0[3]*z[0]-j0[1]*z[2]-j0[2]*z[1];
++        double low=std::min(c,d);
++        if(a>0 && b<0 && -b<2*a)low=std::min(low,c-0.25*b*b/a);
++        if(!(low>64*std::numeric_limits<double>::epsilon()*(std::abs(a)+std::abs(b)+c)))
++          return std::numeric_limits<double>::infinity();
++      }
++      result+=face.weight*q*(1+1/(d*d));
++    }
++    for(int k=0;k<patch.size();++k){
++      int i=patch.global[k];
++      const Eigen::Vector2d delta=(u.row(i)-raw.row(i)).transpose();
++      const double stiffness=opt.tether/model.total_area;
++      result+=.5*stiffness*delta.squaredNorm();
++      if(derivatives)grad.segment<2>(2*k)+=stiffness*delta;
++    }
++    for(const auto& r:rules) {
++      const double s=r.axis.dot((u.row(r.j)-u.row(r.i)).transpose())-opt.clearance;
++      if(s>=r.gap)continue;
++      if(!(s>0.0))return std::numeric_limits<double>::infinity();
++      const double e=s-r.gap,logv=std::log(s/r.gap), t=e/s;
++      result-=penalty*e*e*logv;
++      if(!derivatives)continue;
++      const double slope=-penalty*e*(2*logv+t);
++      const double stiffness=-penalty*(2*logv+4*t-t*t);
++      const int i=2*patch.local[r.i],j=2*patch.local[r.j];
++      if(i>=0)grad.segment<2>(i)-=slope*r.axis;
++      if(j>=0)grad.segment<2>(j)+=slope*r.axis;
++      for(auto a:{i,j})for(auto b:{i,j})if(a>=0 && b>=0 && a>=b)
++        for(int row=0;row<2;++row)for(int col=0;col<2;++col)if(a+row>=b+col)
++          patch.terms.emplace_back(a+row,b+col,(a==b ? stiffness : -stiffness)*r.axis[row]*r.axis[col]);
++    }
++    return result;
++  }
++  int optimize(Eigen::MatrixXd& u,const Eigen::MatrixXd& raw,const std::vector<Edge>& edges,
++               std::set<Edge>& seen, Report& report) {
++    int it=0;Eigen::MatrixXd save(patch.size(),2);
++    auto write=[&](double alpha,const Eigen::VectorXd& d) {
++      for(int k=0;k<patch.size();++k)
++        u.row(patch.global[k])=save.row(k)+alpha*d.segment<2>(2*k).transpose();
++    };
++    for(;it<opt.steps;++it) {
++      const auto old=objective(u,raw,true);
++      if(!std::isfinite(old)||!grad.allFinite())throw std::runtime_error("Invalid local model");
++      const Eigen::VectorXd d=patch.contact_direction(-grad,1./model.total_area,
++                                                     report.solve_retries,report.max_damping);const double gd=grad.dot(d);
++      if(!std::isfinite(gd)||gd>0)throw std::runtime_error("No local descent direction");
++      if(-gd<=1e-14*std::max(old,1e-10))break;
++      for(int k=0;k<patch.size();++k)save.row(k)=u.row(patch.global[k]);
++      bool accepted=false;
++      for(double alpha=1;alpha>=1e-10;alpha*=.5){
++        write(alpha,d);
++        const double next=objective(u,raw,false);if(!std::isfinite(next)||next>old+1e-4*gd*alpha)continue;
++        auto hits=intersections(edges,u,opt.clearance);
++        if(hits.empty()){accepted=true;break;}
++        write(0,d);++report.passes;
++        for(const auto& pair:hits)if(seen.insert(pair).second)
++          separate(u,edges[pair[0]],edges[pair[1]],rules,opt.fraction,opt.clearance);
++      }
++      if(!accepted){write(0,d);break;}
++    }
++    return it;
++  }
++};
++
++inline Report repair_local(const Eigen::MatrixXd& v,const Eigen::MatrixXi& f,
++                     const Eigen::MatrixXd& initial,Eigen::MatrixXd& uv,
++                     Options opt={}) {
++  auto begin=Clock::now();Report report;
++  auto done=[&](bool ok,const std::string& why){
++    report.accepted=ok;report.reason=why;
++    report.seconds=std::chrono::duration<double>(Clock::now()-begin).count();
++    return report;
++  };
++  try{
++    if(v.rows()<3||v.cols()!=3||uv.cols()!=2||initial.cols()!=2||uv.rows()!=v.rows()||initial.rows()!=v.rows()||
++       !uv.allFinite()||!initial.allFinite())return done(false,"Invalid local repair input");
++    if(opt.rings<0||opt.steps<=0||opt.max_patch<1||
++       !(opt.slope>0. && opt.slope<.5 && opt.clearance>=0.)||
++       !std::isfinite(opt.clearance)||
++       !(opt.fraction>0&&opt.fraction<1&&opt.penalty>0&&opt.tether>0&&opt.floor>0)||
++       !std::isfinite(opt.penalty+opt.tether+opt.floor)||
++       !(opt.max_increase>=0&&opt.max_lost_gain>=0&&opt.max_lost_gain<=1))
++      return done(false,"Invalid local repair settings");
++    const double extent=std::max({1.,initial.cwiseAbs().maxCoeff(),uv.cwiseAbs().maxCoeff()});
++    opt.clearance=std::max(opt.clearance,8*std::numeric_limits<float>::epsilon()*extent);
++    uv_coverage::Plan<Eigen::MatrixXi> plan(f,int(v.rows()));
++    Model model(v,f,false);
++    report.start=model.energy(initial);report.raw=model.energy(uv);report.final=report.raw;
++    if(!std::isfinite(report.raw)||!std::isfinite(report.start)||report.raw>report.start+1e-12)
++      return done(false,"Not a locally positive improvement");
++    auto rounded=[&](const Eigen::MatrixXd& u) {
++      const Eigen::MatrixXd z=u.cast<float>().cast<double>();
++      return plan.check(z);
++    };
++    const auto prior=plan.check(uv);
++    if(prior.passed&&rounded(uv).passed){report.first_crossings=0;return done(true,"already passed double and float coverage");}
++    if(!plan.check(initial).passed)return done(false,"Reference failed coverage");
++    Eigen::MatrixXd candidate;
++    auto mask=coherent(initial,f,uv,candidate,opt.slope);
++    if(!plan.check(candidate).passed)return done(false,"Coherent initializer failed coverage");
++    auto edges=plan.contour;
++    for(auto& e:edges)if(e[0]>e[1])std::swap(e[0],e[1]);
++    std::set<Edge> seen;std::vector<Rule> rules;
++    auto pairs=intersections(edges,uv);
++    report.first_crossings=int(pairs.size());
++    report.coherent_total=int(std::count(mask.begin(),mask.end(),1));
++    if(opt.localized)report.closure_passes=limit_region(plan,uv,edges,pairs,mask,candidate,opt.clearance);
++    report.coherent_kept=int(std::count(mask.begin(),mask.end(),1));
++    if(opt.seed)for(const auto& pair:pairs)if(seen.insert(pair).second)
++       separate(candidate,edges[pair[0]],edges[pair[1]],rules,opt.fraction,opt.clearance);
++    Local sub(model,rules,opt,opt.penalty,std::move(mask));
++    report.max_patch=sub.patch.size();
++    report.local_steps=sub.optimize(candidate,uv,edges,seen,report);
++    report.new_constraints=int(rules.size());
++    const auto test=plan.check(candidate);
++    if(!test.passed)return done(false,test.reason);
++    if(!rounded(candidate).passed)return done(false,"Float32 coverage failed");
++    report.final=model.energy(candidate);
++    if(!std::isfinite(report.final) || report.final-report.raw>
++       std::min(opt.max_increase,opt.max_lost_gain*(report.start-report.raw)))
++      return done(false,"Repair energy exceeds budget");
++    if(rules.size()){
++      report.min_gap=std::numeric_limits<double>::infinity();
++      for(const auto& r:rules)report.min_gap=std::min(report.min_gap,
++          r.axis.dot((candidate.row(r.j)-candidate.row(r.i)).transpose()));
++    }
++    report.max_motion=(candidate-uv).rowwise().norm().maxCoeff();
++    uv.swap(candidate);return done(true,"barrier recovery passed double and float coverage");
++  }catch(const std::exception& e){return done(false,e.what());}
++}
++}} // namespace research_sd::recovery
+diff --git a/volume-cartographer/libs/flatboi/native_guard.hpp b/volume-cartographer/libs/flatboi/native_guard.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/native_guard.hpp
+@@ -0,0 +1,82 @@
++#pragma once
++#include "uv_coverage.hpp"
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <cstdint>
++#include <stdexcept>
++#include <vector>
++namespace native_guard {
++// Fail before either optimizer gets an invalid source. A rejected chart may
++// be retried from the initial lattice, a malformed mesh may not.
++template<class V,class F,class U>void source(const V& v,const F& f,const U& u) {
++  if(v.rows()<3||v.cols()!=3||u.rows()!=v.rows()||u.cols()!=2||f.rows()<1||f.cols()!=3||
++      f.minCoeff()<0||f.maxCoeff()>=v.rows()||!v.allFinite()||!u.allFinite())
++    throw std::runtime_error("invalid source mesh or initial lattice");
++  for(int k=0;k<f.rows();++k){
++    const auto i=f(k,0),j=f(k,1),l=f(k,2);
++    const Eigen::Vector3d a=(v.row(j)-v.row(i)).transpose(),b=(v.row(l)-v.row(i)).transpose();
++    const double area=a.cross(b).squaredNorm();
++    if(!(area>0.)||!std::isfinite(area))
++      throw std::runtime_error("degenerate source face "+std::to_string(k)+"; no SLIM fallback");
++    const double det=(u(j,0)-u(i,0))*(u(l,1)-u(i,1))-(u(j,1)-u(i,1))*(u(l,0)-u(i,0));
++    if(!(det>0.)||!std::isfinite(det))
++      throw std::runtime_error("invalid initial lattice face "+std::to_string(k)+"; no SLIM fallback");
++  }
++}
++struct Snap {
++  cv::Vec2f lo,hi;
++  cv::Vec2i dims;
++  long long min_area=std::numeric_limits<long long>::max();
++};
++// Mirrors UvGridRasterizer::determineGridDimensions in source-scale mode.
++// Verification separately reconstructs the fixed-point chart from the actual
++// TIFF dimensions, with no dependency on this C++ code.
++template<class F,class U,class C>Snap snapped(const F& f,const U& u,
++    const cv::Vec2f& scale,bool decimated,const C& coarse) {
++  Snap chart;
++  const auto bad=[](){throw std::runtime_error("invalid snap domain");};
++  if(f.rows()<1||u.rows()<3||u.cols()!=2)bad();
++  for(int j=0;j<2;++j){
++    float lo=u(0,j),hi=lo;
++    for(int i=1;i<int(u.rows());++i){lo=std::min(lo,u(i,j));hi=std::max(hi,u(i,j));}
++    float a=decimated?float(coarse.col(j).minCoeff()):lo;
++    float b=decimated?float(coarse.col(j).maxCoeff()):hi;
++    const float span=b-a;
++    if(!(span>0.f&&span<2.0e9f&&scale[j]>0.f&&span*scale[j]<7.81e6f))bad();
++    int size=std::max(2,int(std::lround(span*scale[j]))+1);
++    if(decimated){
++      const double step=double(span)/(size-1);
++      const double before=std::max(0.,std::ceil((a-lo)/step));
++      const double after=std::max(0.,std::ceil((hi-b)/step));
++      if(!(size+before+after<7.8125e6))bad();
++      a=static_cast<float>(a-before*step);b=static_cast<float>(b+after*step);
++      size+=int(before+after);
++    }
++    chart.lo[j]=a;chart.hi[j]=b;chart.dims[j]=size;
++  }
++  struct Points {
++    std::vector<std::array<int,2>> p;
++    int rows() const {return int(p.size());}
++    int cols() const {return 2;}
++    int operator()(int i,int j)const{return p[i][j];}
++  } lattice;
++  lattice.p.resize(u.rows());
++  for(int i=0;i<int(u.rows());++i)for(int j=0;j<2;++j){
++    const double d=std::max<double>(chart.hi[j]-chart.lo[j],1e-12);
++    const double g=(double(u(i,j))-chart.lo[j])/d*(chart.dims[j]-1);
++    if(!std::isfinite(g)||g*256.<-1.0||g*256.>=2.0e9)bad();
++    lattice.p[i][j]=int(std::llround(g*256.));
++  }
++  // Avoid accepting a hole or inversion introduced only by the rasterizer.
++  const auto check=uv_coverage::check(f,lattice);
++  if(!check.passed)throw std::runtime_error("snapped UV rejected: "+check.reason);
++  for(int i=0;i<int(f.rows());++i) {
++    const auto& a=lattice.p[f(i,0)];const auto& b=lattice.p[f(i,1)];const auto& c=lattice.p[f(i,2)];
++    const long long det=1LL*(b[0]-a[0])*(c[1]-a[1])-1LL*(b[1]-a[1])*(c[0]-a[0]);
++    if(det<=0)bad();
++    chart.min_area=std::min(chart.min_area,det);
++  }
++  return chart;
++}
++}
+diff --git a/volume-cartographer/libs/flatboi/neumann_grid.hpp b/volume-cartographer/libs/flatboi/neumann_grid.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/neumann_grid.hpp
+@@ -0,0 +1,154 @@
++#pragma once
++#include <Eigen/Core>
++#include <algorithm>
++#include <vector>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <stdexcept>
++
++// Geometric multilevel inverse metric on an enclosing UV lattice. It is
++// NOT the energy, nor a constraint: no absent cell enters a face sum.
++// Restriction is the transpose of bilinear interpolation. Symmetric red/black
++// sweeps give an SPD approximate inverse on mean-free fields, up to roundoff.
++namespace research_sd {
++struct GridMetric {
++  struct Pair {
++    double x=0, y=0;
++    Pair operator+(const Pair& r) const { return {x+r.x,y+r.y}; }
++    Pair operator-(const Pair& r) const { return {x-r.x,y-r.y}; }
++    Pair operator*(double s) const { return {x*s,y*s}; }
++    Pair& operator+=(const Pair& r) { x+=r.x;y+=r.y;return *this; }
++  };
++  struct Level {
++    int nx,ny;
++    std::vector<Pair> x,b;
++    Level(int w,int h):nx(w),ny(h),x(w*h),b(w*h){}
++    inline Pair step(int r,int c) const {
++      int i=r*nx+c;
++      Pair a=b[i];
++      int d=0;
++      if(c>0) {a+=x[i-1];++d;}
++      if(c+1<nx) {a+=x[i+1];++d;}
++      if(r>0) {a+=x[i-nx];++d;}
++      if(r+1<ny) {a+=x[i+nx];++d;}
++      return a*(1.0/d);
++    }
++    inline Pair red_residual(int r,int c) const {
++      const int i=r*nx+c;
++      Pair sum;
++      if(c>0)sum+=x[i-1];
++      if(c+1<nx)sum+=x[i+1];
++      if(r>0)sum+=x[i-nx];
++      if(r+1<ny)sum+=x[i+nx];
++      return sum;
++    }
++    // First red sweep starts at zero. Overwrite red directly, then overwrite
++    // black using only red neighbors, so the old iterate needs no clearing.
++    void first_red() {
++      for(int r=0;r<ny;++r)for(int c=r&1;c<nx;c+=2){
++        const int i=r*nx+c;
++        const int d=4-(c==0)-(c==nx-1)-(r==0)-(r==ny-1);
++        x[i]=b[i]*(1./d);
++      }
++    }
++    void sweep(int color) {
++      for(int r=0;r<ny;++r) for(int c=(r+color)&1;c<nx;c+=2)
++        x[r*nx+c]=step(r,c);
++    }
++    void restrict_to(Level& coarse) const {
++      if(!(nx&1))for(int j=0;j<coarse.ny;++j)coarse.b[(j+1)*coarse.nx-1]=Pair{};
++      if(!(ny&1))std::fill(coarse.b.end()-coarse.nx,coarse.b.end(),Pair{});
++      // Immediately after black smoothing, residual is zero there.
++      for(int r=0;r<ny;r+=2) for(int c=0;c<nx;c+=2)
++        coarse.b[(r/2)*coarse.nx+c/2]=red_residual(r,c);
++      for(int r=1;r<ny;r+=2) for(int c=1;c<nx;c+=2) {
++        auto a=red_residual(r,c)*.25;
++        int i=(r/2)*coarse.nx+c/2;
++        coarse.b[i]+=a;coarse.b[i+1]+=a;
++        coarse.b[i+coarse.nx]+=a;coarse.b[i+coarse.nx+1]+=a;
++      }
++    }
++    void add_fine(const Level& coarse) {
++      // Black values are overwritten by the first post-sweep. Interpolate
++      // only red (even/even or odd/odd), which are its only inputs.
++      for(int r=0;r<ny;r+=2)for(int c=0;c<nx;c+=2)
++        x[r*nx+c]+=coarse.x[(r/2)*coarse.nx+(c/2)];
++      for(int r=1;r<ny;r+=2)for(int c=1;c<nx;c+=2) {
++        const int i=(r/2)*coarse.nx+(c/2);
++        x[r*nx+c]+=((coarse.x[i]+coarse.x[i+1])+
++                 (coarse.x[i+coarse.nx]+coarse.x[i+coarse.nx+1]))*.25;
++      }
++    }
++  };
++  std::vector<Level> levels;
++  std::vector<int> index;
++  bool prepare(const Eigen::MatrixXd& uv,const Eigen::MatrixXi& f,double max_padding=2.0) {
++    // Restrict to regular, axis-aligned starting grids only. Arbitrary
++    // parameterizations use the general solver.
++    if(uv.cols()!=2 || uv.rows()<3 || f.rows()<1 || f.cols()!=3 || !uv.allFinite()
++       || f.minCoeff()<0 || f.maxCoeff()>=uv.rows())return false;
++    double sx=0,sy=0;
++    for(int i=0;i<f.rows() && (sx==0 || sy==0);++i)for(int j=0;j<3;++j) {
++      int a=f(i,j),b=f(i,(j+1)%3);
++      double x=std::abs(uv(a,0)-uv(b,0)),y=std::abs(uv(a,1)-uv(b,1));
++      if(x>0 && y==0) sx=x;
++      if(y>0 && x==0) sy=y;
++    }
++    if(!(sx>0 && sy>0 && sx/sy>0.5 && sx/sy<2.0))return false;
++    const auto lo=uv.colwise().minCoeff().eval(),hi=uv.colwise().maxCoeff().eval();
++    const double width=std::round((hi[0]-lo[0])/sx)+1,height=std::round((hi[1]-lo[1])/sy)+1;
++    if(!(width>=2&&height>=2&&width*height<=max_padding*uv.rows()&&width*height<std::numeric_limits<int>::max()/2))return false;
++    int w=static_cast<int>(width),h=static_cast<int>(height);
++    std::vector<bool> used(w*h);
++    index.resize(uv.rows());
++    for(int i=0;i<uv.rows();++i) {
++      double dx=(uv(i,0)-lo[0])/sx,dy=(uv(i,1)-lo[1])/sy;
++      int c=static_cast<int>(std::round(dx)),r=static_cast<int>(std::round(dy));
++      if(c<0||r<0||c>=w||r>=h||std::abs(dx-c)>0.001||std::abs(dy-r)>0.001)return false;
++      int j=r*w+c;
++      if(used[j])return false;
++      used[j]=true;index[i]=j;
++    }
++    for(int i=0;i<f.rows();++i)for(int j=0;j<3;++j){
++      const int a=index[f(i,j)],b=index[f(i,(j+1)%3)];
++      if(std::abs(a%w-b%w)>1||std::abs(a/w-b/w)>1||a==b)return false;
++    }
++    levels.clear();
++    for(;;) {
++      levels.emplace_back(w,h);
++      if(std::max(w,h)<=6)break;
++      w=w/2+1;h=h/2+1;
++    }
++    return true;
++  }
++  void vcycle(std::size_t k) {
++    auto& level=levels[k];
++    level.first_red();
++    if(k+1==levels.size()) {
++      for(int i=0;i<12;++i){level.sweep(1);level.sweep(0);}
++      return;
++    }
++    level.sweep(1);
++    level.restrict_to(levels[k+1]);
++    vcycle(k+1);
++    level.add_fine(levels[k+1]);
++    level.sweep(1);level.sweep(0);
++  }
++  Eigen::VectorXd apply(const Eigen::VectorXd& rhs, double scale) {
++    auto& fine=levels.front(); // Unindexed entries stay zero from construction.
++    Pair mean;const int n=static_cast<int>(index.size());
++    for(int i=0;i<n;++i)mean+=Pair{rhs[2*i],rhs[2*i+1]};
++    mean=mean*(1.0/n);
++    for(int i=0;i<n;++i)fine.b[index[i]]=Pair{rhs[2*i],rhs[2*i+1]}-mean;
++    vcycle(0);
++    Pair drift;for(int i:index)drift+=fine.x[i];drift=drift*(1.0/n);
++    Eigen::VectorXd answer(2*n);
++    for(int i=0;i<n;++i) {
++      const Pair p=(fine.x[index[i]]-drift)*scale;
++      answer[2*i]=p.x;answer[2*i+1]=p.y;
++    }
++    return answer;
++  }
++};
++}
+diff --git a/volume-cartographer/libs/flatboi/patch.hpp b/volume-cartographer/libs/flatboi/patch.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/patch.hpp
+@@ -0,0 +1,183 @@
++// Interior of namespace research_sd. Model must provide jacobian and total_area.
++// Extract a small set A of stiff vertices and all touching face contributions.
++// The rest of the variables B stay global. The harmonic-extension metric
++//
++//   [I -D^-1 C] [D^-1  0] [I        0]
++//   [0       I] [0     P] [-C^T D^-1 I]
++//
++// combines projected local Hessian D=H_AA, C=H_AB and the fast geometric
++// preconditioner P on the remaining vertices. Use the same D in BOTH solves.
++// The Schur metric P works on the trace by zero extension into A; it is not a
++// Schur complement matrix assembled on the full mesh.
++struct Patch {
++  std::vector<int> local, global, touch;
++  struct Cross {int i,j;double xx,xy,yx,yy;};
++  std::vector<Cross> cross;
++  using Entry=Eigen::Triplet<double>;
++  std::vector<Entry> terms;
++  Sparse block;
++  Eigen::SimplicialLLT<Sparse> llt;
++  bool analyzed=false;
++  int size() const { return static_cast<int>(global.size()); }
++
++  void prepare(const Model& model, std::vector<unsigned char> selected,
++               int rings=0, int max_vertices=40000) {
++    if(int(selected.size())!=model.n || rings<0)throw std::invalid_argument("Bad patch mask");
++    global.clear();local.clear();touch.clear();analyzed=false;
++    for(int r=0;r<rings;++r) {
++      auto padded=selected;
++      for(const auto& f:model.faces) {
++        if(selected[f.vertex[0]] || selected[f.vertex[1]] || selected[f.vertex[2]]) {
++          for(auto i:f.vertex)padded[i]=1;
++        }
++      }
++      selected.swap(padded);
++    }
++    for(int i=0;i<model.n;++i)if(selected[i])global.push_back(i);
++    if(size()==0 || size()>max_vertices){global.clear();return;}
++    local.assign(model.n,-1);
++    for(int i=0;i<size();++i)local[global[i]]=i;
++    for(std::size_t i=0;i<model.faces.size();++i) {
++      const auto& f=model.faces[i];
++      if(selected[f.vertex[0]] || selected[f.vertex[1]] || selected[f.vertex[2]])
++        touch.push_back(int(i));
++    }
++    block.resize(2*size(),2*size());
++    terms.reserve(touch.size()*18);
++  }
++  void select_stiff(const Model& model,const Eigen::MatrixXd& uv,double limit,int rings=0) {
++    if(!std::isfinite(limit))return;
++    std::vector<unsigned char> selected(model.n);
++    for(const auto& f:model.faces) {
++      const auto j=model.jacobian(f,uv);
++      const double d=det(j);
++      if(j.squaredNorm()*(1.0+1.0/(d*d))>limit)
++        for(auto i:f.vertex)selected[i]=1;
++    }
++    prepare(model, std::move(selected), rings, std::min(40000,std::max(4,model.n/8)));
++  }
++  // All entries are in normalized energy units.
++  void assemble(const Model& model,const Eigen::MatrixXd& uv,double floor,bool coupling,
++                double regularization=1e-8) {
++    terms.clear();cross.clear();
++    Eigen::Matrix4d hdet;hdet<<0,0,0,1, 0,0,-1,0, 0,-1,0,0, 1,0,0,0;
++    for(int index:touch) {
++      const auto& f=model.faces[index];
++      const auto j=model.jacobian(f,uv);
++      const double d=det(j),q=j.squaredNorm();
++      if(!(d>0) || !std::isfinite(q))throw std::runtime_error("Nonpositive active Jacobian");
++      const Eigen::Vector4d c(j[3],-j[2],-j[1],j[0]);
++      const double d2=d*d,d3=d2*d,d4=d2*d2;
++      Eigen::Matrix4d h=2*(1+1/d2)*Eigen::Matrix4d::Identity()
++        -4/d3*(j*c.transpose()+c*j.transpose())+6*q/d4*(c*c.transpose())-2*q/d3*hdet;
++      project_hessian(h,j,d,q,floor);
++      const auto b=f.basis();
++      const Eigen::Matrix3d xx=f.weight*b*h.topLeftCorner<2,2>()*b.transpose();
++      const Eigen::Matrix3d yx=f.weight*b*h.bottomLeftCorner<2,2>()*b.transpose();
++      const Eigen::Matrix3d yy=f.weight*b*h.bottomRightCorner<2,2>()*b.transpose();
++      for(int r=0;r<3;++r) {
++        const int i=2*local[f.vertex[r]]; if(i<0)continue;
++        for(int s=0;s<3;++s) {
++          const int k=2*local[f.vertex[s]];
++          if(k<0) {
++            if(coupling)cross.push_back({i,2*f.vertex[s],xx(r,s),yx(s,r),yx(r,s),yy(r,s)});
++          }else if(i>=k) {
++            terms.emplace_back(i,k,xx(r,s));
++            terms.emplace_back(i+1,k,yx(r,s));
++            if(i>k) terms.emplace_back(i,k+1,yx(s,r));
++            terms.emplace_back(i+1,k+1,yy(r,s));
++          }
++        }
++      }
++    }
++    for(int i=0;i<2*size();++i)terms.emplace_back(i,i,regularization/model.total_area);
++  }
++  void factorize(bool fixed_pattern=true) {
++    block.setFromTriplets(terms.begin(),terms.end());
++    if(!analyzed || !fixed_pattern){llt.analyzePattern(block);analyzed=true;}
++    llt.factorize(block);
++    if(llt.info()!=Eigen::Success)throw std::runtime_error("Patch factorization failed");
++  }
++  Eigen::VectorXd solve(const Eigen::VectorXd& b) const {
++    Eigen::VectorXd q=llt.solve(b);
++    const double residual=(block.selfadjointView<Eigen::Lower>()*q-b).norm();
++    if(llt.info()!=Eigen::Success || !q.allFinite() || !std::isfinite(residual)
++        || residual>1e-5*std::max(1.0e-18,b.norm()))
++      throw std::runtime_error("Unreliable patch solve");
++    return q;
++  }
++  // Restricted Newton contact solve. Preserve the ordinary result exactly
++  // when it meets the existing residual threshold. On numerical failure,
++  // change only the search metric, never the objective or its acceptance.
++  // Every retry uses the SAME gradient; D is positive per-variable scaling.
++  // Solve (H + mu D) d = rhs, check its residual, and insist on descent.
++  // Damping the search metric is distinct from changing the source metric.
++  Eigen::VectorXd contact_direction(const Eigen::VectorXd& rhs,double reference,
++                                    int& attempts,double& peak) {
++    if(!size()||rhs.size()!=2*size()||!rhs.allFinite()||!(reference>0.)||!std::isfinite(reference))
++      throw std::runtime_error("Nonfinite contact system");
++    try {
++      factorize(false);
++      Eigen::VectorXd d=solve(rhs);
++      const double prod=d.dot(rhs);
++      if((prod>0.&&std::isfinite(prod)) || rhs.cwiseAbs().maxCoeff()==0.)return d;
++    }catch(const std::runtime_error&){
++      // The unmodified solver rejected this direction. Do not consume it.
++    }
++    if(block.rows()!=rhs.size()||!block.coeffs().allFinite())
++      throw std::runtime_error("Invalid contact Hessian");
++    const Eigen::VectorXd diag=block.diagonal();
++    if(!diag.allFinite()||diag.minCoeff()<=0.)
++      throw std::runtime_error("Nonpositive contact curvature");
++    const Eigen::VectorXd scale=diag.cwiseMax(reference);
++    // Keep the original 1e-5 relative residual bound including in the
++    // presence of extreme barrier curvature. Refine residuals first, then
++    // add monotonically increasing diagonal damping if needed.
++    const double tolerance=1.e-5*std::max(rhs.norm(),1.e-18);
++    for(double mu:{0.,1.e-12,1.e-10,1.e-8,1.e-6,1.e-4,1.e-2}){
++      ++attempts;peak=std::max(peak,mu);
++      block.diagonal()=diag+mu*scale;
++      llt.factorize(block);
++      if(llt.info()!=Eigen::Success)continue;
++      Eigen::VectorXd d=llt.solve(rhs);
++      for(int pass=0;pass<3;++pass) {
++        if(llt.info()!=Eigen::Success||!d.allFinite())break;
++        Eigen::VectorXd residual=rhs-block.selfadjointView<Eigen::Lower>()*d;
++        const double check=residual.norm(),curvature=rhs.dot(d);
++        if(!std::isfinite(check))break;
++        if(check<=tolerance&&curvature>0.&&std::isfinite(curvature))return d;
++        if(pass<2){
++          const Eigen::VectorXd correction=llt.solve(residual);
++          if(!correction.allFinite())break;
++          d+=correction;
++        }
++      }
++    }
++    throw std::runtime_error("All checked contact solves failed");
++  }
++  Eigen::VectorXd apply(TraceMetric& grid, const Eigen::VectorXd& b,double scale) const {
++    if(!size())return grid.apply(b,scale);
++    Eigen::VectorXd z(2*size()),r=b;
++    for(int t=0;t<size();++t) {
++      z.segment<2>(2*t)=b.segment<2>(2*global[t]);r.segment<2>(2*global[t]).setZero();
++    }
++    z=solve(z);
++    for(const auto& e:cross) {
++      r[e.j]-=e.xx*z[e.i]+e.yx*z[e.i+1];
++      r[e.j+1]-=e.xy*z[e.i]+e.yy*z[e.i+1];
++    }
++    auto y=grid.apply(r,scale);
++    Eigen::VectorXd by=Eigen::VectorXd::Zero(2*size());
++    for(const auto& e:cross) {
++      by[e.i]+=e.xx*y[e.j]+e.xy*y[e.j+1];
++      by[e.i+1]+=e.yx*y[e.j]+e.yy*y[e.j+1];
++    }
++    z-=solve(by);
++    for(int t=0;t<size();++t)y.segment<2>(2*global[t])=z.segment<2>(2*t);
++    // Translation is a null mode. Recenter after harmonic extension.
++    Eigen::Map<Eigen::Matrix<double,Eigen::Dynamic,2,Eigen::RowMajor>> yy(y.data(),y.size()/2,2);
++    const Eigen::RowVector2d average=yy.colwise().mean();
++    yy.rowwise()-=average;
++    return y;
++  }
++};
+diff --git a/volume-cartographer/libs/flatboi/polish.hpp b/volume-cartographer/libs/flatboi/polish.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/polish.hpp
+@@ -0,0 +1,88 @@
++#pragma once
++#include "local_recovery.hpp"
++
++namespace research_sd { namespace recovery {
++struct PolishOptions {
++  int rings=5, steps=45, passes=2, max_patch=40000;
++  double threshold=.05, seed_near=.12, penalty=3., fraction=.04, tether=1.e-6;
++  int margin_ulps=4;double min_clearance=0.;
++};
++struct PolishPass {
++  int selected,vertices,steps,contacts;
++  double energy,elapsed;
++};
++struct PolishResult {
++  int solve_retries=0;double max_damping=0.;
++  double start=0,final=0,elapsed=0;bool accepted=false;std::string reason;
++  std::vector<PolishPass> pass;
++};
++inline PolishResult polish(const Eigen::MatrixXd& v,const Eigen::MatrixXi& f,
++                    const Eigen::MatrixXd& initial,Eigen::MatrixXd& uv,
++                    const PolishOptions& config={}) {
++  const auto begin=Clock::now();PolishResult result;
++  auto seconds=[&](){return std::chrono::duration<double>(Clock::now()-begin).count();};
++  auto finish=[&](bool ok,const std::string& s){
++    result.elapsed=seconds();result.accepted=ok;result.reason=s;return result;
++  };
++  try {
++    if(uv.cols()!=2||initial.cols()!=2||uv.rows()!=v.rows()||initial.rows()!=v.rows()||
++       !uv.allFinite()||!initial.allFinite())return finish(false,"Invalid UV");
++    if(!(config.rings>=0 && config.passes>0 && config.steps>0 && config.threshold>0 &&
++       config.max_patch>0 && config.seed_near>=0 && config.margin_ulps>0 &&
++       config.penalty>0 && config.tether>0 && config.fraction>0 && config.fraction<1))
++      return finish(false,"Invalid polish settings");
++    auto checked=[&](const Eigen::MatrixXd& u){
++      if(!uv_coverage::check(f,u).passed)return false;
++      const Eigen::MatrixXd z=u.cast<float>().cast<double>();
++      return uv_coverage::check(f,z).passed;
++    };
++    if(!checked(uv))return finish(false,"Input must already pass coverage");
++    Model m(v,f,false);
++    const auto edges=boundary(f);
++    double spacing=0;
++    for(auto e:edges)spacing+=(initial.row(e[0])-initial.row(e[1])).norm();
++    if(!edges.empty())spacing/=edges.size();
++    if(!(spacing>0 && std::isfinite(spacing)))return finish(false,"Invalid spacing");
++    const double extent=std::max({1.,initial.cwiseAbs().maxCoeff(),uv.cwiseAbs().maxCoeff()});
++    result.start=result.final=m.energy(uv);
++    Eigen::MatrixXd candidate=uv;
++    Options opt;
++    opt.rings=config.rings;opt.max_patch=config.max_patch;opt.steps=config.steps;
++    opt.fraction=config.fraction;opt.penalty=config.penalty;opt.tether=config.tether;
++    opt.clearance=std::max(config.min_clearance,config.margin_ulps*std::numeric_limits<float>::epsilon()*extent);
++    for(int i=0;i<config.passes;++i) {
++      Eigen::VectorXd g;
++      const double value=m.fused(candidate,g);
++      if(!std::isfinite(value)||!g.allFinite())return finish(false,"Invalid candidate");
++      std::vector<unsigned char> mask(m.n);
++      const double threshold=config.threshold*spacing/m.total_area;
++      int selected=0;
++      for(int j=0;j<m.n;++j)if(g.segment<2>(2*j).squaredNorm()>threshold*threshold){
++        ++selected;mask[j]=1;
++      }
++      if(!selected)break;
++      std::set<Edge> seen;
++      std::vector<Rule> rules;
++      if(config.seed_near>0){
++        const auto near=intersections(edges,candidate,config.seed_near*spacing);
++        for(const auto& p:near) {
++          separate(candidate,edges[p[0]],edges[p[1]],rules,opt.fraction,opt.clearance);
++          seen.insert(p);
++        }
++      }
++      Local local(m,rules,opt,opt.penalty,std::move(mask));
++      Report log;
++      const auto steps=local.optimize(candidate,uv,edges,seen,log);
++      result.solve_retries+=log.solve_retries;result.max_damping=std::max(result.max_damping,log.max_damping);
++    const double next=m.energy(candidate);
++      if(!(next<=result.final+1.e-12))return finish(false,"True objective did not decrease");
++      result.pass.push_back({selected,local.patch.size(),steps,int(seen.size()),next,seconds()});
++      result.final=next;
++      if(steps==0 || next+1e-12>=value)break;
++    }
++    if(result.final>result.start || !checked(candidate))return finish(false,"Final quality check failed");
++    uv.swap(candidate);
++    return finish(true,"polish passed double and float coverage");
++  }catch(const std::exception& e){return finish(false,e.what());}
++}
++}} // namespace
+diff --git a/volume-cartographer/libs/flatboi/recover.hpp b/volume-cartographer/libs/flatboi/recover.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/recover.hpp
+@@ -0,0 +1,56 @@
++#pragma once
++#include "polish.hpp"
++namespace research_sd { namespace recovery {
++// Float64 and float32 validation only. The application's integer snap is a
++// separate transform and must have its own coverage gate before export.
++inline Report repair(const Eigen::MatrixXd& v,const Eigen::MatrixXi& f,
++                     const Eigen::MatrixXd& initial,Eigen::MatrixXd& uv,
++                     Options options={}) {
++  auto begin=Clock::now();
++  Report r;
++  auto end=[&](bool accepted,const std::string& why){
++    r.accepted=accepted;r.reason=why;
++    r.seconds=std::chrono::duration<double>(Clock::now()-begin).count();
++    return r;
++  };
++  if(!(options.max_increase>=0.)||!std::isfinite(options.max_increase)||
++     options.polish_steps<0||options.polish_rings<0||options.polish_passes<0||
++     !(options.polish_threshold>0.)||!std::isfinite(options.polish_threshold))
++     return end(false,"Invalid repair options");
++  Eigen::MatrixXd candidate=uv;
++  const double hard=options.max_increase;
++  // The local candidate can temporarily exceed the outer acceptance bound.
++  // It is never assigned to the caller before the final gate.
++  options.max_increase=std::max(.01,hard);
++  r=repair_local(v,f,initial,candidate,options);
++  if(!r.accepted)return end(false,r.reason);
++  r.provisional=r.final;
++  if(options.polish_passes>0&&options.polish_steps>0&&r.final>r.raw+1.e-10){
++    PolishOptions b;b.rings=options.polish_rings;b.steps=options.polish_steps;
++    b.passes=options.polish_passes;b.max_patch=options.max_patch;
++    b.threshold=options.polish_threshold;b.min_clearance=options.clearance;
++    const auto q=polish(v,f,initial,candidate,b);
++    r.solve_retries+=q.solve_retries;r.max_damping=std::max(r.max_damping,q.max_damping);
++    for(const auto& pass:q.pass){
++      ++r.polish_passes;r.polish_steps+=pass.steps;
++      r.max_patch=std::max(r.max_patch,pass.vertices);
++    }
++    if(q.accepted){
++      r.final=q.final;r.polished=true;
++      r.max_motion=(candidate-uv).rowwise().norm().maxCoeff();
++      r.min_gap=0.; // no single common plane set survives relinearization
++    }
++  }
++  if(!std::isfinite(r.final)||r.final-r.raw>std::min(hard,options.max_lost_gain*(r.start-r.raw)))
++    return end(false,"Final repair energy exceeds budget");
++  if(options.clearance>0.){
++    try{
++      const auto edges=boundary(f);
++      if(!intersections(edges,candidate,options.clearance).empty())
++        return end(false,"Contact clearance was not met");
++    }catch(const std::exception& e){return end(false,e.what());}
++  }
++  uv.swap(candidate);
++  return end(true,r.polished?"recovery and polish passed double and float coverage":r.reason);
++}
++}} // namespace
+diff --git a/volume-cartographer/libs/flatboi/snap_separation.hpp b/volume-cartographer/libs/flatboi/snap_separation.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/snap_separation.hpp
+@@ -0,0 +1,141 @@
++#pragma once
++#include "grouped_edges.hpp"
++#include "native_guard.hpp"
++#include <chrono>
++#include <string_view>
++namespace snap_separation {
++// A chart can be one-to-one both before and after float conversion and
++// still fold on the integer raster. Correct only a failed full-grid endpoint.
++// A local clearance objective is a heuristic, NEVER a substitute for checking
++// the three actual output representations. Only swap in a passing trial.
++struct Report {
++ int moved=0,pairs=0,cycles=0;
++ double final=0.,max_motion=0.,margin=0.,min_projected=0.,seconds=0.;
++ bool activated=false;
++};
++struct P {
++ double x=0.,y=0.;
++ P operator+(P b)const{return {x+b.x,y+b.y};}
++ P operator-(P b)const{return {x-b.x,y-b.y};}
++ P operator*(double s)const{return {x*s,y*s};}
++ double dot(P b)const{return x*b.x+y*b.y;}
++ double norm()const{return std::hypot(x,y);}
++};
++struct Edge {int a,b;double left,right,bottom,top;};
++struct Constraint {int a,b;P n;double rhs,lambda=0.;};
++inline void require(bool ok,const char* reason){if(!ok)throw std::runtime_error(reason);}
++inline Report repair(const Eigen::MatrixXd& v,const Eigen::MatrixXi& f,
++        Eigen::MatrixXd& u,const cv::Vec2f& scale,double raw,double start,double repaired){
++ using Clock=std::chrono::steady_clock;
++ const auto t=Clock::now();
++ Report out;out.final=repaired;
++ try {
++  native_guard::snapped(f,u.cast<float>(),scale,false,u);
++  out.seconds=std::chrono::duration<double>(Clock::now()-t).count();
++  return out;
++ }catch(const std::runtime_error& e){
++  if(!std::string_view(e.what()).starts_with("snapped UV rejected:"))throw;
++ }
++ out.activated=true;
++ const double margin=std::max(.14,1.1*std::hypot(1./scale[0],1./scale[1])/256.+
++     2.0*std::numeric_limits<float>::epsilon()*u.cwiseAbs().maxCoeff());
++ require(std::isfinite(margin)&&margin<=1.,"snap separation outside supported range");
++ out.margin=margin;
++ const double radius=3.1*margin;
++ auto p=[&](int i){return P{u(i,0),u(i,1)};};
++ const P lo{u.col(0).minCoeff(),u.col(1).minCoeff()},hi{u.col(0).maxCoeff(),u.col(1).maxCoeff()};
++ const bool swap=(hi.y-lo.y)>(hi.x-lo.x);
++ auto along=[&](P a){return swap?P{a.y,a.x}:a;};
++ std::vector<Edge> edges;
++ {
++  grouped_edges::Rows groups(int(u.rows()));
++  for(int i=0;i<f.rows();++i)for(int k=0;k<3;++k)groups.count(f(i,k),f(i,(k+1)%3));
++  groups.finish(f);
++  bool ok=groups.visit([&](int a,int b,bool,int count,bool twin){
++    if(count==1){
++     P x=along(p(a)),y=along(p(b));
++     edges.push_back({a,b,std::min(x.x,y.x),std::max(x.x,y.x),std::min(x.y,y.y),std::max(x.y,y.y)});
++    }
++    return count==1||twin;
++  });
++  require(ok,"snap separation needs coherent manifold edge incidence");
++ }
++ std::sort(edges.begin(),edges.end(),[](const Edge& a,const Edge& b){
++  if(a.left!=b.left)return a.left<b.left;
++  if(a.a!=b.a)return a.a<b.a;
++  return a.b<b.b;
++ });
++ std::vector<int> slot(u.rows(),-2),vertex;
++ auto local=[&](int i){
++  if(slot[i]==-2){
++   P t=p(i);
++   if(float(t.x)<=float(lo.x)||float(t.x)>=float(hi.x)||float(t.y)<=float(lo.y)||float(t.y)>=float(hi.y))slot[i]=-1;
++   else {slot[i]=int(vertex.size());vertex.push_back(i);}
++  }return slot[i];
++ };
++ std::vector<Constraint> planes;
++ std::uint64_t tested=0;
++ for(std::size_t i=0;i<edges.size();++i){
++  Edge a=edges[i];
++  for(std::size_t j=i+1;j<edges.size()&&edges[j].left<=a.right+radius;++j){
++   require(++tested<100000000ull,"snap separation broad phase budget");
++   Edge b=edges[j];
++   if(b.top<a.bottom-radius||b.bottom>a.top+radius||a.a==b.a||a.a==b.b||a.b==b.a||a.b==b.b)continue;
++   // Closest points of two disjoint 2D segments: at least one is an endpoint.
++   P axis;double nearest=std::numeric_limits<double>::infinity();
++   auto projection=[&](P x,P y,P z,double sign){
++    P d=z-y;double den=d.dot(d);require(den>0.,"collapsed original boundary edge");
++    P q=(x-y)-d*std::clamp((x-y).dot(d)/den,0.,1.);
++    double dd=q.norm();if(dd<nearest){nearest=dd;axis=q*sign;}
++   };
++   projection(p(a.a),p(b.a),p(b.b),1.);projection(p(a.b),p(b.a),p(b.b),1.);
++   projection(p(b.a),p(a.a),p(a.b),-1.);projection(p(b.b),p(a.a),p(a.b),-1.);
++   if(nearest>radius)continue;
++   require(nearest>1e-11,"zero-distance features have no reliable separating plane");
++   const P n=axis*(1./nearest);
++   require(++out.pairs<=100000,"snap separation constraint budget");
++   for(int x:{a.a,a.b})for(int y:{b.a,b.b}){
++    planes.push_back({local(x),local(y),n,margin-(p(x)-p(y)).dot(n)});
++   }
++  }
++ }
++ require(!planes.empty(),"snap issue not explained by local boundary features");
++ std::vector<P> delta(vertex.size());
++ auto get=[&](int i){return i<0?P{}:delta[i];};
++ // Deterministic dual coordinates for the strongly convex minimum-motion
++ // objective ||d||^2 / 2 + 250/2 sum_i max(0, b_i - n_i (d_a-d_b))^2.
++ // Exact geometric and objective checks below govern acceptance even if
++ // this bounded inner iteration has not converged.
++ constexpr double regularizer=1./250.;
++ for(int pass=0;pass<512;++pass){
++  double largest=0;
++  for(auto& r:planes){
++   const double residual=r.rhs-r.n.dot(get(r.a)-get(r.b))-regularizer*r.lambda;
++   double update=std::max(-r.lambda,residual/(regularizer+(r.a>=0)+(r.b>=0)));
++   r.lambda+=update;
++   if(r.a>=0)delta[r.a]=delta[r.a]+r.n*update;
++   if(r.b>=0)delta[r.b]=delta[r.b]-r.n*update;
++   largest=std::max(largest,std::abs(update));
++  }
++  out.cycles=pass+1;if(largest<1e-11)break;
++ }
++ out.min_projected=margin;
++ for(const auto& r:planes)out.min_projected=std::min(out.min_projected,margin-r.rhs+r.n.dot(get(r.a)-get(r.b)));
++ Eigen::MatrixXd candidate=u;
++ for(std::size_t i=0;i<vertex.size();++i){
++  const double motion=delta[i].norm();require(std::isfinite(motion)&&motion<=2.*margin,"snap separation motion cap");
++  if(motion==0.)continue;
++  ++out.moved;out.max_motion=std::max(out.max_motion,motion);
++  candidate(vertex[i],0)+=delta[i].x;candidate(vertex[i],1)+=delta[i].y;
++ }
++ require(out.moved&&candidate.allFinite(),"snap separation produced no finite update");
++ require(uv_coverage::check(f,candidate).passed,"double coverage failed after snap separation");
++ require(uv_coverage::check(f,candidate.cast<float>()).passed,"float coverage failed after snap separation");
++ native_guard::snapped(f,candidate.cast<float>(),scale,false,candidate);
++ out.final=research_sd::Model(v,f).energy(candidate);
++ require(std::isfinite(out.final)&&out.final<=start&&out.final<=repaired+1.e-5&&
++   out.final-raw<=std::min(1.e-3,.2*(start-raw)),"snap separation energy-loss cap");
++ u.swap(candidate);out.seconds=std::chrono::duration<double>(Clock::now()-t).count();
++ return out;
++}
++}
+diff --git a/volume-cartographer/libs/flatboi/subset.hpp b/volume-cartographer/libs/flatboi/subset.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/subset.hpp
+@@ -0,0 +1,72 @@
++// Among all vertex displacements altered by the Lipschitz initializer,
++// activate only connected pieces implicated in actual overlap. Join by face
++// incidence on the original mesh: no triangle may mix an active and an
++// inactive changed point. Each triangle therefore agrees entirely with
++// either the raw or the coherent chart (unchanged vertices are shared).
++// Global intersections are separate and need a full check. Bring in any
++// newly implicated pieces; if uncertain use the complete initializer.
++inline int limit_region(const uv_coverage::Plan<Eigen::MatrixXi>& plan,
++                const Eigen::MatrixXd& raw,const std::vector<Edge>& edges,
++                const std::vector<Edge>& pairs,std::vector<unsigned char>& mask,
++                Eigen::MatrixXd& coherent_uv,double margin) {
++  const int n=plan.n;
++  std::vector<int> parent(n,-1);
++  for(int i=0;i<n;++i)if(mask[i])parent[i]=i;
++  auto root=[&](int i){
++    while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
++    return i;
++  };
++  const auto& f=plan.f;
++  for(int t=0;t<f.rows();++t) {
++    int a=-1;
++    for(int k=0;k<3;++k){
++      const int j=f(t,k);if(!mask[j])continue;
++      const int b=root(j);
++      if(a<0)a=b;
++      else if(a!=b){parent[std::max(a,b)]=std::min(a,b);a=std::min(a,b);}
++    }
++  }
++  std::vector<unsigned char> activated(n,0);
++  std::vector<int> changed;
++  for(int i=0;i<n;++i)if(mask[i]){parent[i]=root(i);changed.push_back(i);}
++  auto extend=[&](const std::vector<Edge>& contacts){
++    int added=0;
++    for(auto p:contacts)for(auto e:p)for(int i:edges[e]){
++      if(mask[i]&&!activated[parent[i]]){activated[parent[i]]=1;++added;}
++    }
++    return added;
++  };
++  auto hit=pairs;
++  if(hit.empty())hit=intersections(edges,raw,margin);
++  Eigen::MatrixXd current=raw;
++  int added=extend(hit);
++  for(int pass=1;pass<=24 && added;++pass){
++    for(int i:changed)if(activated[parent[i]])current.row(i)=coherent_uv.row(i);
++    hit=intersections(edges,current,margin);
++    added=extend(hit);
++    if(!hit.empty()&&added>0)continue;
++    const auto audit=plan.check(current);
++    if(!audit.passed){
++      // A contained island need not intersect another contour. Expand the
++      // affected connected component from the offending winding witness.
++      if(audit.reason!="invalid winding count"&&audit.reason!="proper contour crossing"&&
++         audit.reason!="coincident nonhorizontal contour")break;
++      std::vector<unsigned char> near(n);
++      if(audit.first>=0&&audit.first<n)near[audit.first]=1;
++      if(audit.second>=0&&audit.second<n)near[audit.second]=1;
++      for(int ring=0;ring<3 && added==0;++ring){
++        for(auto i:changed)if(near[i]&&!activated[parent[i]]){activated[parent[i]]=1;++added;}
++        if(added)break;
++        auto grown=near;
++        for(int t=0;t<f.rows();++t)if(near[f(t,0)]||near[f(t,1)]||near[f(t,2)])
++          for(int k=0;k<3;++k)grown[f(t,k)]=1;
++        near.swap(grown);
++      }
++      continue;
++    }
++    if(!hit.empty())break;
++    for(int i:changed)mask[i]=activated[parent[i]];
++    current.swap(coherent_uv);return pass;
++  }
++  return 0;
++}
+diff --git a/volume-cartographer/libs/flatboi/trace_metric.hpp b/volume-cartographer/libs/flatboi/trace_metric.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/trace_metric.hpp
+@@ -0,0 +1,245 @@
++#pragma once
++#include "neumann_grid.hpp"
++#include <Eigen/Sparse>
++#include <Eigen/SparseCholesky>
++#include <array>
++#include <map>
++#include <numeric>
++#include <limits>
++namespace research_sd {
++// A chart-aware, low-resolution elastic trace space. Q1 functions live on an
++// enclosing grid. Unlike a regular image pyramid, a basis is split wherever
++// its positive support is disconnected in the source triangles. This keeps
++// the two banks of a narrow slit from acquiring artificial coarse links.
++// Contributions come only from actual triangles. Empty lattice cells do not
++// enter the objective or this coarse form.
++//
++// At unit planar stretch the true 2-D symmetric Dirichlet Hessian acting on a
++// displacement D is 8 ||sym grad(D)||². Blend it with 6 ||grad(D)||² to keep
++// rotations softly regularized. All entries are in unit-lattice coordinates:
++// area cancels gradient scaling, total source area is applied in the inverse.
++//
++// B = gamma P K^-1 P^T + (I-tau P M^-1 P^T) G (I-tau P M^-1 P^T)
++// is symmetric positive on the mean-free space, with G the fast padded
++// V-cycle and M the row-sum lumped P^T P. Project out translations separately
++// in each trace component before and after the solve. A tiny mass term
++// addresses finite precision on partial supports and redundant shapes.
++struct TraceMetric:GridMetric {
++  using Matrix=Eigen::SparseMatrix<double>;
++  using Key=std::array<int,4>;
++  struct Basis {Key id;std::array<std::uint16_t,4> q;};
++  struct DSU {
++    std::vector<int> parent;
++    explicit DSU(int n):parent(n){std::iota(parent.begin(),parent.end(),0);}
++    int root(int a){
++      while(parent[a]!=a){parent[a]=parent[parent[a]];a=parent[a];}
++      return a;
++    }
++    int join(int a,int b){
++      a=root(a);b=root(b);
++      if(a>b)std::swap(a,b);
++      parent[b]=a;return a;
++    }
++  };
++  struct Element {
++    std::array<double,10> uu{},vv{};
++    std::array<double,16> vu{};
++  };
++  std::vector<Basis> basis;
++  std::vector<int> component;
++  std::vector<double> lump,cmass;
++  Matrix coarse;
++  Eigen::SimplicialLLT<Matrix> factor;
++  int width=0,step=0,nc=0,parts=0,extra=0;
++  double inv=0,weight=0,filter=0;
++  struct Local {
++    std::array<int,3> v,x,y,offset;
++  };
++  Local local(const Eigen::MatrixXi& f,int t)const{
++    Local l;
++    for(int j=0;j<3;++j){
++      int i=f(t,j);l.v[j]=i;
++      l.x[j]=index[i]%width;l.y[j]=index[i]/width;
++    }
++    const int left=(std::min({l.x[0],l.x[1],l.x[2]})/step)*step;
++    const int top=(std::min({l.y[0],l.y[1],l.y[2]})/step)*step;
++    for(int j=0;j<3;++j)
++      l.offset[j]=(l.x[j]==left+step)+2*(l.y[j]==top+step);
++    return l;
++  }
++  void setup_trace(const Eigen::MatrixXi& f,int spacing,int max_nodes,
++                   double strength,double tau,double elasticity,double regularization,
++                   bool split=true) {
++    if(spacing==0 || strength==0.)return;
++    if(spacing<2||spacing>255||max_nodes<2||!std::isfinite(strength)||!(strength>0)||
++       !(tau>=0&&tau<=1)||!(elasticity>=0&&elasticity<=1)||!(regularization>0)||
++       !std::isfinite(regularization))throw std::invalid_argument("Invalid trace metric settings");
++    if(index.size()>=std::size_t(std::numeric_limits<int>::max()/4))
++      throw std::runtime_error("Trace needs fewer candidate basis references");
++    width=levels.front().nx;step=spacing;weight=strength;filter=tau;
++    const int n=int(index.size()),coarse_w=(width-1)/step+2;
++    const int coarse_h=(levels.front().ny-1)/step+2;
++    inv=1./(step*step);
++    basis.resize(n);
++    std::vector<int> nominal(coarse_w*coarse_h,-1);
++    int nominal_used=0;
++    for(int i=0;i<n;++i){
++      const int col=index[i]%width,row=index[i]/width;
++      const int x=col%step,y=row%step;
++      auto& b=basis[i];b.id.fill(-1);
++      auto q=[&](int k){return std::uint16_t(((k&1)?x:step-x)*((k&2)?y:step-y));};
++      const int base=(row/step)*coarse_w+(col/step);
++      for(int k=0;k<4;++k)if((b.q[k]=q(k))){
++        const auto p=base+(k&1)+coarse_w*(k>>1);
++        if(nominal[p]<0)nominal[p]=nominal_used++;
++        if(!split)b.id[k]=nominal[p];
++      }
++    }
++    if(nominal_used>max_nodes)throw std::runtime_error("Increase trace spacing to fit budget");
++    if(split){
++      DSU dsu(4*n);
++      for(int t=0;t<f.rows();++t) {
++        const auto l=local(f,t); Key rep;rep.fill(-1);
++        for(int j=0;j<3;++j)for(int k=0;k<4;++k)if(basis[l.v[j]].q[k]){
++          const int c=k+l.offset[j];
++          if(c>3)throw std::runtime_error("Invalid bilinear corner offset");
++          const int a=l.v[j]*4+k;
++          if(rep[c]<0)rep[c]=a;else dsu.join(rep[c],a);
++        }
++      }
++      nc=0;
++      // DSU always chooses the lowest slot, so its representative has
++      // already received its final number when a nonroot is visited.
++      for(int i=0;i<n;++i)for(int k=0;k<4;++k)if(basis[i].q[k]){
++        const int r=dsu.root(i*4+k);
++        basis[i].id[k]=r==i*4+k?nc++:basis[r/4].id[r%4];
++      }
++    }else nc=nominal_used;
++    extra=nc-nominal_used;
++    if(nc>max_nodes)throw std::runtime_error("Split trace exceeds budget");
++    lump.assign(nc,0.);
++    for(const auto& b:basis)for(int k=0;k<4;++k)
++      if(b.id[k]>=0)lump[b.id[k]]+=b.q[k]*inv;
++    DSU joins(nc);
++    std::map<Key,Element> elements;
++    Key last;last.fill(-1);Element* cursor=nullptr;
++    for(int t=0;t<f.rows();++t){
++      auto l=local(f,t);Key ids;ids.fill(-1);
++      int q[3][4]={};
++      for(int j=0;j<3;++j){
++        const auto& b=basis[l.v[j]];
++        for(int k=0;k<4;++k)if(b.q[k]) {
++          const int c=k+l.offset[j];
++          if(c>3 || (ids[c]!=-1&&ids[c]!=b.id[k]))throw std::runtime_error("Inconsistent trace support");
++          q[j][c]=b.q[k];ids[c]=b.id[k];
++        }
++      }
++      if(!cursor || ids!=last){
++        cursor=&elements[ids];last=ids;
++        int origin=-1;
++        for(auto z:ids)if(z>=0){if(origin<0)origin=z;else joins.join(origin,z);}
++      }
++      const int x1=l.x[1]-l.x[0],x2=l.x[2]-l.x[0],y1=l.y[1]-l.y[0],y2=l.y[2]-l.y[0];
++      if(x1*y2-y1*x2!=1)throw std::runtime_error("Trace needs positive grid triangles");
++      double x[4],y[4];
++      for(int a=0;a<4;++a) {
++        const int p=q[1][a]-q[0][a],r=q[2][a]-q[0][a];
++        x[a]=inv*(p*y2-r*y1);y[a]=inv*(x1*r-x2*p);
++      }
++      auto& h=*cursor;
++      for(int a=0;a<4;++a){
++        for(int b=0;b<=a;++b){
++          const int i=a*(a+1)/2+b;
++          h.uu[i]+=(3+elasticity)*x[a]*x[b]+(3-elasticity)*y[a]*y[b];
++          h.vv[i]+=(3-elasticity)*x[a]*x[b]+(3+elasticity)*y[a]*y[b];
++        }
++        if(elasticity>0)for(int b=0;b<4;++b)
++          h.vu[4*a+b]+=2*elasticity*x[a]*y[b];
++      }
++    }
++    component.assign(nc,-1);parts=0;
++    for(int i=0;i<nc;++i) {
++      int j=joins.root(i);component[i]=j==i?parts++:component[j];
++    }
++    cmass.assign(parts,0.);
++    for(int i=0;i<nc;++i)cmass[component[i]]+=lump[i];
++    std::vector<Eigen::Triplet<double>> terms;
++    terms.reserve((elasticity>0?36:20)*elements.size()+2*nc);
++    auto emit=[&](int i,int j,double value){
++      if(i<j)std::swap(i,j);
++      if(value!=0.)terms.emplace_back(i,j,value);
++    };
++    for(auto& it:elements){
++      const auto& ids=it.first;const auto& h=it.second;
++      for(int a=0;a<4;++a)if(ids[a]>=0){
++        for(int b=0;b<=a;++b)if(ids[b]>=0){
++          const int i=a*(a+1)/2+b;
++          emit(2*ids[a],2*ids[b],h.uu[i]);
++          emit(2*ids[a]+1,2*ids[b]+1,h.vv[i]);
++        }
++        if(elasticity>0)for(int b=0;b<4;++b)if(ids[b]>=0)
++          emit(2*ids[a]+1,2*ids[b],h.vu[4*a+b]);
++      }
++    }
++    for(int i=0;i<nc;++i){
++      const double diagonal=lump[i]*inv*regularization;
++      emit(2*i,2*i,diagonal);emit(2*i+1,2*i+1,diagonal);
++    }
++    coarse.resize(2*nc,2*nc);coarse.setFromTriplets(terms.begin(),terms.end());
++    factor.compute(coarse);
++    if(factor.info()!=Eigen::Success)throw std::runtime_error("Coarse elastic factor failed");
++  }
++  Eigen::VectorXd restrict_field(const Eigen::VectorXd& r)const{
++    Eigen::VectorXd c=Eigen::VectorXd::Zero(2*nc);
++    for(std::size_t i=0;i<basis.size();++i){
++      const auto& b=basis[i];const double x=r[2*i]*inv,y=r[2*i+1]*inv;
++      for(int k=0;k<4;++k)if(b.id[k]>=0){
++        const int j=2*b.id[k];c[j]+=x*b.q[k];c[j+1]+=y*b.q[k];
++      }
++    }
++    return c;
++  }
++  void add(Eigen::VectorXd& u,const Eigen::VectorXd& c,double alpha=1.)const{
++    for(std::size_t i=0;i<basis.size();++i) {
++      const auto& b=basis[i];double x=0,y=0;
++      for(int k=0;k<4;++k)if(b.id[k]>=0){
++        const int j=2*b.id[k];x+=b.q[k]*c[j];y+=b.q[k]*c[j+1];
++      }
++      u[2*i]+=alpha*inv*x;u[2*i+1]+=alpha*inv*y;
++    }
++  }
++  void subtract_translation(Eigen::VectorXd& q,bool dual)const{
++    std::vector<Pair> avg(parts);
++    for(int i=0;i<nc;++i)avg[component[i]]+=Pair{q[2*i],q[2*i+1]}*(dual?1.:lump[i]);
++    for(int i=0;i<parts;++i)avg[i]=avg[i]*(1./cmass[i]);
++    for(int i=0;i<nc;++i){
++      const auto shift=avg[component[i]]*(dual?lump[i]:1.);
++      q[2*i]-=shift.x;q[2*i+1]-=shift.y;
++    }
++  }
++  Eigen::VectorXd apply(const Eigen::VectorXd& r,double scale) {
++    if(!nc)return GridMetric::apply(r,scale);
++    auto b=restrict_field(r);
++    Eigen::VectorXd z;
++    if(filter>0.) {
++      auto avg=b;
++      for(int i=0;i<nc;++i)avg.segment<2>(2*i)/=lump[i];
++      auto residual=r;add(residual,avg,-filter);
++      z=GridMetric::apply(residual,scale);
++    }else z=GridMetric::apply(r,scale);
++    subtract_translation(b,true);
++    Eigen::VectorXd q=factor.solve(b);
++    const double resid=(coarse.selfadjointView<Eigen::Lower>()*q-b).norm();
++    if(factor.info()!=Eigen::Success || !q.allFinite()||!std::isfinite(resid)
++       ||resid>1.e-5*std::max(b.norm(),1.e-18))
++      throw std::runtime_error("Inaccurate coarse elastic solve");
++    subtract_translation(q,false);
++    q*=6*scale*weight;
++    if(filter>0.){
++      auto smooth=restrict_field(z);
++      for(int i=0;i<nc;++i)q.segment<2>(2*i)-=(filter/lump[i])*smooth.segment<2>(2*i);
++    }
++    add(z,q);return z;
++  }
++};
++} // namespace research_sd
+diff --git a/volume-cartographer/libs/flatboi/uv_coverage.hpp b/volume-cartographer/libs/flatboi/uv_coverage.hpp
+new file mode 100644
+--- /dev/null
++++ b/volume-cartographer/libs/flatboi/uv_coverage.hpp
+@@ -0,0 +1,136 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace uv_coverage {
++// Check for positive-area overlaps of a triangular parameterization.
++// Given strictly positive oriented faces, the sum of windings of their
++// oriented boundaries counts covers off all edges. Interior edges cancel,
++// leaving only oriented boundary edges. In each open y-slab between boundary
++// vertices, nonhorizontal boundary x-coordinates are affine in y. If no pair
++// exchanges order on that slab, one winding scan suffices. This test includes
++// holes and disjoint or nested components, not only the single-disk case.
++// Floating point guard, NOT a proof of strict embedding: edge and vertex
++// touches, coincident horizontal segments and zero-area contacts at slab
++// endpoints are not certified. A negative result may mean "inconclusive".
++struct Report {
++    bool passed = false;
++    int faces = 0, boundary = 0, slabs = 0, max_active = 0, max_coverage = 0;
++    int first = -1, second = -1;
++    std::string reason;
++};
++template<class Faces, class UV>
++Report check(const Faces& f, const UV& uv) {
++    Report out;
++    auto fail = [&](const char* why, int i = -1, int j = -1) {
++        out.reason = why; out.first = i; out.second = j; return out;
++    };
++    if (uv.cols() != 2 || uv.rows() < 3 || f.cols() != 3 || f.rows() < 1 ||
++        f.rows() > std::numeric_limits<int>::max()/3 ||
++        uv.rows() > std::numeric_limits<int>::max()) return fail("invalid dimensions");
++    for (int i = 0; i < uv.rows(); ++i)
++        if (!std::isfinite(uv(i,0)) || !std::isfinite(uv(i,1))) return fail("nonfinite coordinate", i);
++    auto x = [&](int i) -> long double { return uv(i,0); };
++    auto y = [&](int i) -> long double { return uv(i,1); };
++    struct Edge { int low, high, change; };
++    struct Event { long double y; int id; bool start; };
++    std::vector<Edge> edges;
++    std::vector<Event> events;
++    {
++        std::vector<std::uint64_t> directed;
++        directed.reserve(std::size_t(f.rows())*3);
++        for (int t = 0; t < f.rows(); ++t) {
++            int v[3];
++            for (int k = 0; k < 3; ++k) {
++                if (f(t,k) < 0 || f(t,k) >= uv.rows()) return fail("face index out of range", t);
++                v[k] = static_cast<int>(f(t,k));
++            }
++            const auto a = (x(v[1])-x(v[0]))*(y(v[2])-y(v[0]));
++            const auto b = (y(v[1])-y(v[0]))*(x(v[2])-x(v[0]));
++            const auto eps = 32*std::numeric_limits<long double>::epsilon()*(std::abs(a)+std::abs(b));
++            if (!(a-b > eps)) return fail("nonpositive or uncertain UV area", t);
++            ++out.faces;
++            for (int k = 0; k < 3; ++k) {
++                int i = v[k], j = v[(k+1)%3];
++                directed.push_back((std::uint64_t(std::min(i,j))<<33) |
++                                   (std::uint64_t(std::max(i,j))<<1) | (i>j));
++            }
++        }
++        std::sort(directed.begin(), directed.end());
++        for (std::size_t p = 0; p < directed.size(); ) {
++            auto key = directed[p];
++            int i = static_cast<int>(key>>33), j = static_cast<int>((key>>1)&0xffffffffu);
++            if (key&1) std::swap(i,j);
++            std::size_t end = p+1;
++            while (end < directed.size() && (directed[end]>>1)==(key>>1)) ++end;
++            if (end-p == 1) {
++                ++out.boundary;
++                if (y(i) != y(j)) {
++                    const int id = static_cast<int>(edges.size());
++                    const int change = (y(i)>y(j)) ? 1 : -1;
++                    if (change == 1) std::swap(i,j);
++                    edges.push_back({i,j,change});
++                    events.push_back({y(i),id,true});
++                    events.push_back({y(j),id,false});
++                }
++            } else if (end-p != 2 || directed[p+1]==key) {
++                return fail("edge incidence or orientation inconsistent", i,j);
++            }
++            p = end;
++        }
++    }
++    if (events.empty()) return fail("no contour");
++    std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.y < b.y; });
++    std::set<int> active;
++    struct Interval { long double lower, upper; int id; };
++    std::vector<Interval> lane;
++    for (std::size_t p = 0; p < events.size(); ) {
++        const auto lo = events[p].y;
++        while (p < events.size() && events[p].y == lo) {
++            auto e = events[p++];
++            if (e.start) active.insert(e.id); else active.erase(e.id);
++        }
++        if (p == events.size() || active.empty()) continue;
++        const auto hi = events[p].y;
++        ++out.slabs; out.max_active = std::max(out.max_active,static_cast<int>(active.size()));
++        lane.clear();
++        for (auto id:active) {
++            const auto& e = edges[id];
++            auto at = [&](long double h) {
++                if (h == y(e.low)) return x(e.low);
++                if (h == y(e.high)) return x(e.high);
++                return x(e.low)+(x(e.high)-x(e.low))*((h-y(e.low))/(y(e.high)-y(e.low)));
++            };
++            const auto l=at(lo), u=at(hi);
++            if (!std::isfinite(l) || !std::isfinite(u)) return fail("unresolved contour coordinate", id);
++            lane.push_back({l,u,id});
++        }
++        std::sort(lane.begin(),lane.end(),[](const Interval& a,const Interval& b) {
++            return a.lower == b.lower ? a.upper < b.upper : a.lower < b.lower;
++        });
++        int covers = 0;
++        for (std::size_t k = 0; k < lane.size(); ++k) {
++            const auto& z = lane[k];
++            if (k) {
++                const auto& w = lane[k-1];
++                if (w.upper > z.upper) return fail("proper contour crossing", edges[w.id].low,edges[z.id].low);
++                if (w.upper == z.upper && w.lower == z.lower)
++                    return fail("coincident nonhorizontal contour", edges[w.id].low,edges[z.id].low);
++            }
++            covers += edges[z.id].change;
++            out.max_coverage = std::max(out.max_coverage, covers);
++            if (covers > 1 || covers < 0) return fail("invalid winding count", edges[z.id].low,edges[z.id].high);
++        }
++        if (covers != 0) return fail("contour did not close");
++    }
++    if (!active.empty() || out.max_coverage != 1) return fail("unresolved contour");
++    out.passed = true; out.reason = "no positive-area overlap detected";
++    return out;
++}
++} // namespace uv_coverage

@@ -1,0 +1,32 @@
+{
+  "base": "659e2fadb836d44063ed831d85517154ec852f11",
+  "variant": "stable_chart_grouped_strict_safe_maps_fast",
+  "files": {
+    "vc_reader/src/cpp/sources/image_encode.cpp": "245dcf239cae79b656c5849870edba06ccdaa14f45d566e2e6e063ce58de1c26",
+    "volume-cartographer/apps/src/vc_render_tifxyz.cpp": "025dcd79fa2384f43ba507ddb78db87f248acaeff65cc7dc09a94eeafab64d63",
+    "volume-cartographer/core/include/vc/core/util/uv_chart/chart.hpp": "4e6a98544915dd778f96f70d60d7e227274919361c6497c2b44bb64bc9a17efa",
+    "volume-cartographer/core/include/vc/core/util/uv_chart/exact.hpp": "5251b11541f8302911e38728e06621630ec99461e1ae76a159aa33a7d8231ed2",
+    "volume-cartographer/core/include/vc/core/util/uv_chart/precise.hpp": "fa5352284af4b344ab92a7c8396860ace0631e0378d32eafa4820adf9e9cb2c2",
+    "volume-cartographer/core/src/SurfaceMeshing.cpp": "20c801e7d22dfa7c6ba28636c127b717f49ec0cd52176126e5be020029c5a29e",
+    "volume-cartographer/libs/flatboi/active.hpp": "1511b099ab6035205b3c868dd986f11115cb41a3a7d75a96a06538c857ea496b",
+    "volume-cartographer/libs/flatboi/continuous_lift.hpp": "2fdb049709735a8155f826cfe027adb3c0545f8411b753a9bb315ab20df1be89",
+    "volume-cartographer/libs/flatboi/coverage_plan.hpp": "f52b00542eb61c3dc4b6e0dd253c12b9545d724131295026a99d69a0e29f714e",
+    "volume-cartographer/libs/flatboi/descent.inc.hpp": "88a8cb04875aca56b08c176abcfb314eed8c5e7618b595d4f49ead9c63a37ed5",
+    "volume-cartographer/libs/flatboi/flatboi.cpp": "4c2fb7b638c27a2ffb0d504d3901171600c5365d27f94cab4d5692dcf2567691",
+    "volume-cartographer/libs/flatboi/grid_lbfgs.hpp": "9dd1964e35ade9e2753088d01a9f5d681320d8376abf5bf0aa87b21155f034cf",
+    "volume-cartographer/libs/flatboi/grouped_edges.hpp": "1c929846b3a5aaac33c765ebece3237b2470d2d78244d68925bff4bee236d8c2",
+    "volume-cartographer/libs/flatboi/lipschitz.hpp": "194821bbc554841e2ec28bcdf6e368ab416d9bf72030065d075dfc2707dcf3fb",
+    "volume-cartographer/libs/flatboi/local_recovery.hpp": "8db59673b278cb4a8ebde1193a2d649ea536f92a5093a3a639edb2af545f46a4",
+    "volume-cartographer/libs/flatboi/native_guard.hpp": "3c3518f6ffb21a41efde1b7c44b7ecb729c992f9076257f1277f44ad32bff56e",
+    "volume-cartographer/libs/flatboi/neumann_grid.hpp": "84e281ed7d00a14eff9f5ff5a6a547da8682598ec92bc9f6c5585878ae9c47ac",
+    "volume-cartographer/libs/flatboi/patch.hpp": "4549ffe288f35e845419eec3ebde0be76d947113906c8b8f251c9191b1292545",
+    "volume-cartographer/libs/flatboi/polish.hpp": "10477ed81f7c5ac6a8ff4fd300536461354db6d8a63446e21cd24997814be282",
+    "volume-cartographer/libs/flatboi/recover.hpp": "d3935d918139546c0491252546617fd1470327a480bff41127a81726321c8dfb",
+    "volume-cartographer/libs/flatboi/snap_separation.hpp": "a46f6683e0c95bc7b24fb90ea71e89dce1ba95fab393896fc0536172ae061901",
+    "volume-cartographer/libs/flatboi/subset.hpp": "a5841f02d9fe6d2f8d5b5b09e0ac9f3abc5df1370346b1770f8d56834b4700bd",
+    "volume-cartographer/libs/flatboi/trace_metric.hpp": "7cc21e11c288fa7ac528fb0f024fa011ec93ee9b45ea439410ca035076b7b703",
+    "volume-cartographer/libs/flatboi/uv_coverage.hpp": "99f3c9a929c42ca04e2a74e173130f01ff1c040fb6a3685dfb7408f20ab2a0f1"
+  },
+  "sha256": "2bff330c7bb621c4903d4d4ae00b8cae18373287cbdded43cdd0fa836419fed3",
+  "bytes": 184990
+}

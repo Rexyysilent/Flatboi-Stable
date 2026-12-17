@@ -1,0 +1,6 @@
+# Sources and scope
+
+- Upstream [ScrollPrize Villa](https://github.com/ScrollPrize/villa/tree/659e2fadb836d44063ed831d85517154ec852f11), including Volume Cartographer, Flatboi and vc_reader. Preserve upstream copyright and license notices. The patch includes upstream context. No new license is granted here for third-party code, scans or surfaces.
+- [Vesuvius Challenge data](https://scrollprize.org/data), PHerc. 1667 and PHerc. Paris 4, 7.91 µm surface meshes. See the object paths and input hashes in [design.json](evidence/design.json) and follow the original terms for each source. For EduceLab-Scrolls see [Parsons et al. (2023)](https://doi.org/10.48550/arXiv.2304.02084). No scan, input coordinate grid, rendered scroll imagery or binary dependency is redistributed here.
+- Historical study dated 14 December 2026. The study plan SHA-256 is `ff7a236928c02541c6eb225a53f67b813534baecb1992d215e9776011cac8b5b`. The clean patch SHA-256 is `2bff330c7bb621c4903d4d4ae00b8cae18373287cbdded43cdd0fa836419fed3`.
+- The exported measurements preserve per-process hashes for the original run and check records. Local paths, full logs, and private workspaces are omitted. The plot is generated from the exported numerical results. The clean release proof uses the saved assembly log ending and paired control hashes. File integrity checks cannot establish independent replication.

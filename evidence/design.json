@@ -1,0 +1,482 @@
+{
+  "plan_sha256": "ff7a236928c02541c6eb225a53f67b813534baecb1992d215e9776011cac8b5b",
+  "binary_sha256": {
+    "slim": "6bfd56d1bf91392bb57207aca70667273cf307f5540eac1ed72c99b62989b48a",
+    "pn": "2417cdbcec33b49f8854e5666e1b0fb3f364b332cbf3e7a4b5d7de1d1dcbaba9",
+    "swift": "e3c1c8586bddd5e6995f9bf085d4fb60ca9c08a1c9a0f6894c5188b0f921c494",
+    "stable": "f4798e29965dd30530dd0c5f3a980aa37ef8c46b887eb1067f50898f9b89cce7"
+  },
+  "selected": [
+    "PHercParis4-11",
+    "PHerc1667-9",
+    "PHercParis4-20",
+    "PHerc1667-14",
+    "PHercParis4-12",
+    "PHerc1667-10"
+  ],
+  "census": [
+    {
+      "name": "PHerc1667-3",
+      "vertices": 117847,
+      "faces": 233646,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "68451c2d53d4bc7eb92015ab396030dd51685d8731e645629c221ac99b2dea6b",
+        "x.tif": "cffe5ccc3b86d2f88e8a4e126dc00eead2557961e2b10c8572fc3aaa3456f1c1",
+        "y.tif": "9b53c4b2b016c5030a10db99697c14aa87a9c4e9478a4ee5ed6d2cf7d12c9341",
+        "z.tif": "a897425b07ab18555cf88a5a90c8473d609b720196fced0d704d7cf44b342cd6"
+      }
+    },
+    {
+      "name": "PHerc1667-4",
+      "vertices": 227974,
+      "faces": 453556,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "8541ecd40b1ebde86381585283ed6f6e61f36f78ac07b5283745d37ac3cabc05",
+        "x.tif": "86f693e2116707ac6b536674dfa1119e5d2f03865f20fc46148f7e0f5dcaf335",
+        "y.tif": "89d79b851aa240bdf679bcb38669d395c3ad7fbdb54cb8648bc82e0c818a2a50",
+        "z.tif": "e20bf1d0574662da435f1c356df1f35eb5e647d0efc1ab86eb084734f1805e07"
+      }
+    },
+    {
+      "name": "PHerc1667-5",
+      "vertices": 237136,
+      "faces": 471756,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "6cda03b2d7384127cf23a5436af8afd637c980e1250768913236681340528d5b",
+        "x.tif": "4c758f96aa693d767a4e540e7225cdc2bc0bafe0cdc901b0d32c6042ce810eb4",
+        "y.tif": "b9dc24446ea7c598fd8c6543f49576c541bac46f2a75e78e0986ab08bdac8bd5",
+        "z.tif": "4edc27061e1165898a81cb179623ab4a2a925a9b6a26e68052ed8382a8481a12"
+      }
+    },
+    {
+      "name": "PHerc1667-6",
+      "vertices": 239124,
+      "faces": 475742,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "80ccc5429daad8171dbd813db71f551692f713adc71f3ccfeb322aa05a55bd76",
+        "x.tif": "730538af03a6e30466abe828a41901eaa060d34f403d6295bb53b156ca8ae289",
+        "y.tif": "6b44ddbc8a5bb7a0317a3fd97fb67dd6301acdee44a4574f5268f8a3a980c788",
+        "z.tif": "c1af86edda1b8d8604a95593ed9669b232163abb7d68741587d5c165282e40fc"
+      }
+    },
+    {
+      "name": "PHerc1667-7",
+      "vertices": 215984,
+      "faces": 429400,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "a5778438899b88cd5bf723d92c349f5a97dfe83aeef162ff4c9c7914921a5a2b",
+        "x.tif": "c72dc78e2ffb778ed1cbdadc6f634b2adc40a22f6bb5b7ff6843beea7ed73a87",
+        "y.tif": "609d11bc9eb81eda632060bbf01906c0486794a3c3e936423fda60bd8fe39638",
+        "z.tif": "d08b0ba0518779f52247e7946959ce0757b4bdc79d941856263bbf315c98ec25"
+      }
+    },
+    {
+      "name": "PHerc1667-8",
+      "vertices": 223842,
+      "faces": 445020,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "9e6c676b73b7b72ec9c6466a80cd5e10fb5759ad7722f98851ed6ff3e0193cd8",
+        "x.tif": "b7c676e7a8b648ebb9b1d4dafea4f077a2d297e224536667f41d1323bf40ef4d",
+        "y.tif": "6f5e2c534d10dc7d8d4afc9e541c932fda0404a43946cd83d0ba58399b87ad91",
+        "z.tif": "8cfd4a97e1a2d2e628574a405c79c42b96ef2b4c866dbfef21fc4a207fe3a153"
+      }
+    },
+    {
+      "name": "PHerc1667-9",
+      "vertices": 109093,
+      "faces": 216118,
+      "eligible": true,
+      "selected": true,
+      "source": {
+        "meta.json": "75607d2176dc6b630b4ff7f28b2f0ccea0ae08405700e3159451ffcbf44ea714",
+        "x.tif": "9a17eddda7ba13e64f6fda854b7bddfa98655dc27a1f05c0fbc9cf41311559d4",
+        "y.tif": "d7570b53a0a7058ae94cf296540c07c01897268bf23d492586807d0ef52b247b",
+        "z.tif": "786aae730673e379b8984ce5c448a831727814348c1f73fa085ad11947235c94"
+      }
+    },
+    {
+      "name": "PHerc1667-10",
+      "vertices": 197004,
+      "faces": 391536,
+      "eligible": true,
+      "selected": true,
+      "source": {
+        "meta.json": "259df17c9fcbc628aa26c3f6f0c433dc6084080df5880b082967623b3aa592f4",
+        "x.tif": "41b9444b2862de5e998cc82a24c8251cb73e626fc5646dc71c53a9e5fea0e13f",
+        "y.tif": "1e669bbcdda8e5b8aa4667142aeaf45bd92e25fc58408b8d7a436c67f42f0606",
+        "z.tif": "221a204ff1dac3d6374edb637274b7a499167b0c81ec8188038b94171f12d477"
+      }
+    },
+    {
+      "name": "PHerc1667-11",
+      "vertices": 192737,
+      "faces": 383022,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "e988bf2a6ae06de0a1dd740075347941911588c0d9cafa3026b802f2a3634d34",
+        "x.tif": "67b6d31e20773ba9d471e3cd88ea9ef279c314b6df768cc901938b666b658860",
+        "y.tif": "d1c74a25d8a32e1830b79623b83ddeb382c4fba28736a7ccf0e2e8fcc470092e",
+        "z.tif": "13d85aefd9706df1cf11ecd79220ff519d3d55d8b2f2f9c0e3bb243bd9363248"
+      }
+    },
+    {
+      "name": "PHerc1667-12",
+      "vertices": 206621,
+      "faces": 410764,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "bd4d86a4d60d16b5e51ef410bd2c2b40e06ec56c8f3360726444bc849b220f42",
+        "x.tif": "dc59d07cefcd06e6935584e77d595dc86ca0a4413e2118e8a3acad3bb35c267d",
+        "y.tif": "262da20267ed5a18f25ac490af038fa89236302506116becbeb7c1d40743256d",
+        "z.tif": "efd5afdb3baa6b38f6120ade4208e84671e8604c5178bc75de2f35a823b61df0"
+      }
+    },
+    {
+      "name": "PHerc1667-13",
+      "vertices": 202702,
+      "faces": 402640,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "96ab6a46fff38e7301140d92f397c8ba35f05e59d516ca16f858e4a774dbd643",
+        "x.tif": "2240f2860be5b9f9e79bd7341d44fbd5189cae9fe373c9e0654bd64ae779c431",
+        "y.tif": "ac7533c74da81c4dc3dd9b8531634496bb28169641460f8fadc2a3296d167446",
+        "z.tif": "0d5b8be96567abd481f5cecd19f467acb6d49e2538d2a4a9faafba09065e5902"
+      }
+    },
+    {
+      "name": "PHerc1667-14",
+      "vertices": 168361,
+      "faces": 334408,
+      "eligible": true,
+      "selected": true,
+      "source": {
+        "meta.json": "302cdd1d9fca2a9f878f28232e64cf08e998e8e4a8646b29fe00a3c52bf50a77",
+        "x.tif": "883e16bbf1f39faab802070b3e523aee2712b8d68f7471ded8e27ef695c729ef",
+        "y.tif": "48c6d2465c6374e0fa0abe70dcc270d621caaa2d21bd7a65938e8f3151521581",
+        "z.tif": "3588e0a77b615581a54e9ea683786e4b6e0ebcd8adee11bcb9e43e7b58c2f5ef"
+      }
+    },
+    {
+      "name": "PHerc1667-15",
+      "vertices": 181850,
+      "faces": 361278,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "f81b76bc37bf9d3dd6258be778deacea66a9ceeb777f8243e4bb6799dfdf4417",
+        "x.tif": "daf29b14e11169cc983437e0d02d45f5615577bf9217bf455a090753426c4417",
+        "y.tif": "3b7a0479712c06271847d1713a8f72dab1352ed852ed38f726b6f0af72fe096f",
+        "z.tif": "43a02b1ceaf6df10a964fa3759778a454c35cad83bebd7d900a749ddaeb9ddb4"
+      }
+    },
+    {
+      "name": "PHerc1667-16",
+      "vertices": 187630,
+      "faces": 372858,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "3b7505e58b32fed0992c3550d32334ef01966606f583e0486687873f3b7f8189",
+        "x.tif": "21632811d8631e5ac634f99b1e9241218d33325f07ad3533cd9e49f5542a262b",
+        "y.tif": "2e2b36a205cb542a9a463e784ba9784a79bb4e3c7389cbe6556fd349fb9d544e",
+        "z.tif": "1bab22fe770c885e3e89f35c784a9090cf44fbc445cd4b5c4112e3418dedaddb"
+      }
+    },
+    {
+      "name": "PHerc1667-17",
+      "vertices": 157341,
+      "faces": 312378,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "894718e8aab0016a4deb719bf2ec086212c34f5e2d08d3974f2fd23fce2f3303",
+        "x.tif": "7d93c9bb9bf7e8c6ba50e2be73a7a17972f7578360c2ce707dcd59346ac223ad",
+        "y.tif": "a002e0497cc36b919d18611c0561f531953803150bd0feba0edd7f253acba405",
+        "z.tif": "ae6ca667cfb44259ab1d1c0859202b394a3a0b437fda3193079689db098aa9c9"
+      }
+    },
+    {
+      "name": "PHerc1667-18",
+      "vertices": 130993,
+      "faces": 259716,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "366a2d651cfa0cb084a49edf47a3480ecf4f25a692711738585a56cc83d1a94c",
+        "x.tif": "92a44e50ebf4bf2bded914e7da53f7b31e8bbd62174ffc6bf2f29cece11e84fa",
+        "y.tif": "4d4714008dc166930f79426d1f318798980196c4d35fd07c68105a95645664ff",
+        "z.tif": "41e074eec6ac2da5245f792590d59530504a8444ff1adb23795827b9c789cb4d"
+      }
+    },
+    {
+      "name": "PHercParis4-0",
+      "vertices": 381234,
+      "faces": 759088,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "65060941042668d44e83aead82669b92a34c1ea734c250047daf3d36ea4c2e4b",
+        "x.tif": "4a4ce60cd6a48e248d483b13060092ea3a8e53645a9cb968b19e9da3313deccb",
+        "y.tif": "5563e189d187aa8626688c9b5d81af3eb93b7e3cf8b78a961c2506cb1ae57f16",
+        "z.tif": "7cb742a28a818014d7a8de2c61b080f946996986973bfd3f4ad8aa4244941dfc"
+      }
+    },
+    {
+      "name": "PHercParis4-1",
+      "vertices": 496778,
+      "faces": 989510,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "078057f30f7235427fae72cc1a81550da6a7a218b2dc66d0004c53376d7f6c7e",
+        "x.tif": "1f4ed880074451eb9c144d15e8c12674645067f2f1810a4f49f14fea87445d41",
+        "y.tif": "f742cce51088a1f59d40d55032e00b89355c166715133dabffe359aba3a4bff7",
+        "z.tif": "fae72678471185658a69d63772a4403192fab2fe668920dec41d1f7e614bba14"
+      }
+    },
+    {
+      "name": "PHercParis4-4",
+      "vertices": 812543,
+      "faces": 1620608,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "7a701e34057fc64e0e79f76bd65def73267f6b6d52ea576fa124916d59cbfb78",
+        "x.tif": "f5d9dfb965f07a578c7bba72061c8fdb2df1e74230b8fd87f433944dd1674494",
+        "y.tif": "01a649dc0ff1582d32a281b6992d4a4dc49a4789d4a06385937fcf60cd5c6e38",
+        "z.tif": "4514191e496fab5869ea49a5af51d3b926d6897d2cc0bbecea8c4cabfd51e08c"
+      }
+    },
+    {
+      "name": "PHercParis4-5",
+      "vertices": 331665,
+      "faces": 660216,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "72d560cc64b2109f8eaf344a66e5b2fbc924ecae9fae8b911c9dd93956ad4676",
+        "x.tif": "ce832c2e630d5ff5d13b9657f671f47fe82ebfe4fd601a2fa34f19ec8757fec8",
+        "y.tif": "2ee2f784d8d718f405507ad631524ea82931980196203ea51bc4713b0ad09b4d",
+        "z.tif": "93cd0c7590d97ac14a14bffb2e053f3c8581c7ecc5467a6f62172c864b5d5218"
+      }
+    },
+    {
+      "name": "PHercParis4-6",
+      "vertices": 526048,
+      "faces": 1047154,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "13cd6d479c4894bf6018f0c3ebec0a438d0040b72c68628372d1bccce4322ff4",
+        "x.tif": "72e0594a586af60de5eef9b12aa5fed88538436cc468a631ed312ec56089d552",
+        "y.tif": "f3e081ca5c4d7c2cba1b69458b41562f585174ebe31474c6b7d32381f5b82664",
+        "z.tif": "e66b80a5e1dbaa5a2fb28fef032d5fecfbad080d6c1aa0506eb58ca31a100f3e"
+      }
+    },
+    {
+      "name": "PHercParis4-7",
+      "vertices": 299218,
+      "faces": 595846,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "9daa3dea66abb691a41c4138834909ff0424ac00d184865d3f12c33dfceff94d",
+        "x.tif": "f537a9030c4878aea5277f8aa9baa298b8bff05a13667e96e99662fdc171e077",
+        "y.tif": "1bc7c52bfe3eb8090caf34f8fd2702b9b82d405ff1fb66b42ca82aba2db555fe",
+        "z.tif": "d80a34b98c712d49c107e37bea022b28364d8fd6d4f89c9f827cb6ded6b89e39"
+      }
+    },
+    {
+      "name": "PHercParis4-8",
+      "vertices": 372036,
+      "faces": 741208,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "1a94957b464878bf95238566f0cb5b1629f207a6b0f4eed56647208a5ca6a02e",
+        "x.tif": "2ccbfa2b77a2af19289e1bf790b53e3073e1f5c97c61fe9f65c3a372cc43d82b",
+        "y.tif": "3facfafca75f1f911e1b345a41732ffc751906f68fdae7cfe9de2943b98ab26d",
+        "z.tif": "2a22f2605dbe50e41a1fbe7b0cbf3a2d553bd8f109a64321f771cc9c07f365e2"
+      }
+    },
+    {
+      "name": "PHercParis4-9",
+      "vertices": 421707,
+      "faces": 840088,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "538439c1ddac7216bb96074e9e10bc39ce8d0855bbd2bd52a579d8ef9b203b83",
+        "x.tif": "e7e250ca7a2157b844815f7a67f5efa27ab825c73dda1df0bc890cfde3448079",
+        "y.tif": "c098feaf7f3774f29cc56a64407eca8e3ec869d803b5ab9f235d218b8ba2034e",
+        "z.tif": "530e700a35d0c3911cdd2fe666877f2aaa1b6872f12abdcf58d3a2da2c71770c"
+      }
+    },
+    {
+      "name": "PHercParis4-10",
+      "vertices": 288308,
+      "faces": 574024,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "7d3cf1d97c18942fdcfcdb2565b2967d37154e31d9e4375e29de465f81213b17",
+        "x.tif": "8698231761120f4c491698c4ede7b73bd0db887071dd9811481e6b24c20cdd4f",
+        "y.tif": "8a10448133c122f6b0ad64c9771a71237d00d3dab8606a2e85097212f87368c1",
+        "z.tif": "d085d0d8e7fa0f06389bcb9303d12a9c0b715e46d35164781b0a36859a2cb733"
+      }
+    },
+    {
+      "name": "PHercParis4-11",
+      "vertices": 60176,
+      "faces": 118330,
+      "eligible": true,
+      "selected": true,
+      "source": {
+        "meta.json": "66184dff8f009e8e210bad08b011eae8dd7a9a9534d9cd90ebebcaeeeec8a609",
+        "x.tif": "bff17d87a4e942d395b844e25fe508c1891bf21e70bb8bcd854894616e21a0d6",
+        "y.tif": "8dbfa703442b34de0f3f6f960fd4ebccac46e62e7b57c5b0a98610f418f43896",
+        "z.tif": "4f63f179346b1a814b749af8e44fc0efc330ca5c70d06165e517a4e665eadf1e"
+      }
+    },
+    {
+      "name": "PHercParis4-12",
+      "vertices": 129168,
+      "faces": 256330,
+      "eligible": true,
+      "selected": true,
+      "source": {
+        "meta.json": "72903e20eaea20bf3de6054eefbab41ac86ebc943c9bcdec753408b42507f319",
+        "x.tif": "8d4e20921bba421cd4b006cab50dd22d1c4b54b5514ba51147515ef3cbd6d664",
+        "y.tif": "c2e3f2d40cd89b91137f18dd8cb7f34815e749b60a1f2d1c9250aa03e8874c67",
+        "z.tif": "1012cc0d5a7c4687af69e49608764677699e41ca364ed303a4ecc1ed2fbb5a65"
+      }
+    },
+    {
+      "name": "PHercParis4-14",
+      "vertices": 124077,
+      "faces": 245992,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "75bb0ac86d0ed626c0a66ca302a4a8fe156f9de036da238ed26742b418e75012",
+        "x.tif": "f7247bbd3ef55b334ee5e58ce749fa9d9cd074f9c321cdbe5d7190be4038f90d",
+        "y.tif": "15432fd0678f8bd16e31bd705df4c96518561a0d86b588e61eb2d2511c3169ea",
+        "z.tif": "18455c11e1ec60a077b5a18cfc4a3b9e3f52e650421b40da0e6c0cd4fece6db0"
+      }
+    },
+    {
+      "name": "PHercParis4-15",
+      "vertices": 115841,
+      "faces": 229582,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "df8fb9604fa6f7b4da589555d39751ba14ab80f8192126e5744fd8e4dabbc3e1",
+        "x.tif": "58b93704216be5a94c753659a5ce8265aca7edf11b48736c9fca588a22d11cfd",
+        "y.tif": "12c5645e26cbe7101b6ad3d7149889daccf443cde0127879529d22ad5f2ca5dc",
+        "z.tif": "e9b756a8e50fe4b632b1f93f85df9914bfc29bd84035a2c116eb7c825273e82d"
+      }
+    },
+    {
+      "name": "PHercParis4-16",
+      "vertices": 111046,
+      "faces": 220014,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "1bd2896367e05304a2fbd4cfb669f8653f00dc740b5be6d7acad97bba348b160",
+        "x.tif": "d1fd4844b9213056fe766262f5944ddbb0c1e9deaa4e368368420bc4a8a70c59",
+        "y.tif": "105249c72f6b434a9a8e3517933522601f3200c8c85b4f914d299068ebd825fa",
+        "z.tif": "945906d07e526725cdecf75b67cc1d2ab9151d2d312472d1488cffc6a29f8d47"
+      }
+    },
+    {
+      "name": "PHercParis4-17",
+      "vertices": 104399,
+      "faces": 206724,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "0a6fa5231a29e15cfdee98a8486976a68eb498c3f393e51280b05ef18cb843a7",
+        "x.tif": "47d54bbf39e4d13d9e391f071d69db92f3355be0fa7374990380fd986e4539b9",
+        "y.tif": "c656251fe23b3d697714d3acbe02418cf89b2d0607b8f8cc514d163e6a66a9cf",
+        "z.tif": "09fa9dc9e59e821038c3e655897451be9fe6cfc8705b99df7aaf7df37de21371"
+      }
+    },
+    {
+      "name": "PHercParis4-18",
+      "vertices": 84448,
+      "faces": 166766,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "214a73bfc9c92b9f97eca51d81c7bf0d5876cda7153d09582c4a19b886fd83c7",
+        "x.tif": "3fe958486d378a529c7135d16edb17eac3ce0ad1633ef58dc1f3a3a4075012e8",
+        "y.tif": "4784636d62839026862cb434bb92e3d81842123bf1beb4f849b33a73dfc10175",
+        "z.tif": "aa5cbe7047bbd60e66715fbc785eba09de4dfccbf6a2a91fe8345f4f640717dd"
+      }
+    },
+    {
+      "name": "PHercParis4-19",
+      "vertices": 93198,
+      "faces": 184292,
+      "eligible": true,
+      "selected": false,
+      "source": {
+        "meta.json": "e24544246227420575c8b3bc1a0e7d1fdfb0f2276240591e53f727fbc2e6cca0",
+        "x.tif": "2f81215ba5d4340cd662536f93120b377ed903945495534d14ab972023749cbc",
+        "y.tif": "6c68727114f513db98e43055cc218a5d7d9b127897a15e1bd0fb614c35551850",
+        "z.tif": "ff0a926c3927778e12a5bd436b0b8c4d4022d2720f135579a8fe2c49fc14ed49"
+      }
+    },
+    {
+      "name": "PHercParis4-20",
+      "vertices": 104939,
+      "faces": 207680,
+      "eligible": true,
+      "selected": true,
+      "source": {
+        "meta.json": "d038d6ed79fe085932c3a5a3ac696697c72bdf7f743869618b4c78b574270ac8",
+        "x.tif": "b8f522602fcbcc85d07853af80a92a09e5316b4a648404ad673d02e6b3fac9b8",
+        "y.tif": "f4f0a91c84015ccba3e81357ab52cec1c0ddc8045c9d401ea44b096cfbae4326",
+        "z.tif": "2c3768516b929e60f82c66b25acc14c5157241d880cfbcff096eb8b60e20e2ba"
+      }
+    },
+    {
+      "name": "PHercParis4-21",
+      "vertices": 529815,
+      "faces": 1056450,
+      "eligible": false,
+      "selected": false,
+      "source": {
+        "meta.json": "181d7b8ec7072158b5a58a7d6b724de5281ac830ea7fda423a7fbcfef8b168df",
+        "x.tif": "eb0b16c78ca2957fcf2eced9074a6afe76125b3f161c85fa32bc11d5a5aaf62a",
+        "y.tif": "3202d14d693606497ec4aa2fced6574076225b67aac80499aef17bdf680f6189",
+        "z.tif": "c4367e25608e0f5549bdca40913f5294464085724d44be48185450c265aaf5de"
+      }
+    }
+  ],
+  "paths": {
+    "PHercParis4-11": "PHercParis4/segments/20260602204401-5753_-7/mesh/20260602204401-on-20230205180739-7.91um.tifxyz/",
+    "PHerc1667-9": "PHerc1667/segments/20260108140509-w011_20260108140509268_flatboi/mesh/20260108140509-on-20231117161658-7.91um.tifxyz/",
+    "PHercParis4-20": "PHercParis4/segments/20260603193311-5753_-1_copy/mesh/20260603193311-on-20230205180739-7.91um.tifxyz/",
+    "PHerc1667-14": "PHerc1667/segments/20260123230000-w037_2026012323_flatboi/mesh/20260123230000-on-20231117161658-7.91um.tifxyz/",
+    "PHercParis4-12": "PHercParis4/segments/20260602225659-5753_0/mesh/20260602225659-on-20230205180739-7.91um.tifxyz/",
+    "PHerc1667-10": "PHerc1667/segments/20260110010000-w033_2026011001_flatboi/mesh/20260110010000-on-20231117161658-7.91um.tifxyz/"
+  }
+}

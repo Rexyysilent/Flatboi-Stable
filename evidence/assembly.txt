@@ -1,0 +1,2 @@
+11 test case(s) passed
+{"systems":36,"input_rejections":14,"comparison_rejections":15,"matrix_max_scaled_error":4.0587141623299694e-06,"rhs_max_scaled_error":4.399237206337711e-06,"lifecycle_max_absolute_error":0,"real_vertices":0,"real_faces":0}

@@ -1,0 +1,105 @@
+{
+  "app": "497f62e9697401f123acec70c31a1b394d26ec6e0aa547af8186b395ec6b843c",
+  "patch": "stable-v1",
+  "changes": "2bff330c7bb621c4903d4d4ae00b8cae18373287cbdded43cdd0fa836419fed3",
+  "checks": [
+    {
+      "case": "default8",
+      "reference": "release-direct-v1/control8",
+      "sha256": {
+        "surface.tifxyz_heat_L2.png": "12da1be5b84facbf06f3caef9d9041dee70a05584f0445c0494377458d9fb067",
+        "surface.tifxyz_heat_logarea.png": "9e0bc44161872d444b041e7656046ca65b4e8cc815a10771b5ba778b3561ebc5",
+        "surface.tifxyz_heat_Linf.png": "50b7710a1220da16a0ce22fbe8a2d9333e7c6325cedf3c9134a436fadad431b4",
+        "surface.tifxyz_heat_ranges.txt": "b962b310da5283d191331daca4998c7cbaf2ad324fb34656c7a6460b4aae3390",
+        "surface.tifxyz_energies_flatboi.txt": "1b5ad087751f3a6c26455cbc73e57ab9d8b00600ed9b71f25ac3f7ac8f2ffd1a",
+        "surface.tifxyz_heat_kappa.png": "2d0b77b36e3ef4512d0765122ff5b98637351c7112d2ca961e309bc80cf2cdb0",
+        "surface.tifxyz/x.tif": "58c77ae78789ccae003bb1e91f720f9e018f1f5b6c13330e4bb69b113731432f",
+        "surface.tifxyz/z.tif": "d81472ae85cea718e5013a41740503bfd2776823aa7efc7d4d163033c86df6f4",
+        "surface.tifxyz/y.tif": "e198ebb41ba9c4a8bc09a394b90acaf8059d279822dbace0cda9d0d52d05b6c3"
+      },
+      "wall_s": 2.361898610000935,
+      "peak_kib": 270976
+    },
+    {
+      "case": "holdout-29",
+      "reference": "stable-v1/holdout-29",
+      "sha256": {
+        "surface.tifxyz_heat_L2.png": "57996d903e12dc00880433b26718181670c18473957890e70e47f049987be767",
+        "surface.tifxyz_heat_logarea.png": "d74a4f0eb8982609bd07199d5193eb6336e4e5f3a1e808a960042716dbe375e0",
+        "surface.tifxyz_heat_Linf.png": "53ea5f6b38bd6566a017ddf47e4d262b293c7b8d2eb471d44aba05cb229c448a",
+        "surface.tifxyz_heat_ranges.txt": "4d379210ab8eb33ceb836764431f23c649324c86a1d251cb9a4da4875225218d",
+        "surface.tifxyz_energies_flatboi.txt": "2a3f45c808d9717011789ed27db1ad452df07d1ce77bdda10e0d946eda18f6eb",
+        "surface.tifxyz_heat_kappa.png": "850587cd91d0f69573cd15ec3ebcb32bd9a824ef994fa50410eda34a4b32029c",
+        "surface.tifxyz/x.tif": "5502da0fc436b18d1303ebf49b1f455cac56cc5e3cc04c0c8c95625faca47a48",
+        "surface.tifxyz/z.tif": "fb8bd3ba84dbcfbf768a1ce9ff129f0d0909fda3614fcc93d5b27c0c213e9715",
+        "surface.tifxyz/y.tif": "51689eee8664983abe117d1a2a01f37cf05073db90bb21b8848dc3f16af52315"
+      },
+      "wall_s": 233.042054532998,
+      "peak_kib": 1154476,
+      "chart_sha256": "b3cc04b4646f69a06bfb87425e499b1470a033d491b1b4e9ca03353beda37535",
+      "record": {
+        "before_recovery": 8.014554154674213,
+        "chart_format": "VCPULL1",
+        "coverage": "recovery and polish passed double and float coverage",
+        "coverage_after_snap": "passed",
+        "crossings_before": 254,
+        "extra_endpoint": true,
+        "final_energy": 8.016472657147947,
+        "fine_faces": 3188866,
+        "initial_energy": 8.191473179813226,
+        "iteration_limit_accepted": false,
+        "local_constraints": 2448,
+        "local_steps": 360,
+        "max_local_vertices": 63756,
+        "max_shift": 400.50266845872915,
+        "method": "stable_grid_lbfgs",
+        "min_gap": 0.0,
+        "outer_steps": 117,
+        "passes": 131,
+        "polish": {
+          "accepted": true,
+          "closures": 3,
+          "passes": 2,
+          "steps": 280
+        },
+        "polish_budget_per_pass": 140,
+        "polish_rings": 7,
+        "recovery_max_damping": 0.0,
+        "recovery_s": 148.870040266,
+        "recovery_solve_retries": 1,
+        "safe_lift": false,
+        "snap_dimensions_xy": [
+          2800,
+          645
+        ],
+        "snap_min_signed_det": 425,
+        "snap_separation": {
+          "activated": true,
+          "cycles": 512,
+          "energy_after": 8.016472657147947,
+          "energy_before": 8.016470084936069,
+          "margin": 0.14,
+          "max_motion": 0.09644693650237095,
+          "minimum_projected": 0.1397763506272019,
+          "pairs": 491,
+          "seconds": 2.501299734,
+          "vertices": 496
+        },
+        "snap_subpixel": 256,
+        "solver_reason": "relative-energy tolerance",
+        "split_trace": {
+          "backtracks": 79,
+          "checks": 1,
+          "deferred": 0,
+          "extra": 278,
+          "nodes": 26363,
+          "parts": 8,
+          "rescues": 29
+        },
+        "strict_stop_scope": "unconstrained solver only, before any clearance or snap correction",
+        "strictly_converged": true,
+        "warm_local_steps": 12
+      }
+    }
+  ]
+}
